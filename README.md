@@ -5,20 +5,17 @@ From the repository root: `poetry install`, then
 
 ## Android
 
-Enable USB debugging; `adb devices` must show an authorized device.
-On Windows, set `PYTHONIOENCODING=utf-8`. With Flutter on PATH:
+Enable USB debugging and authorize the device in `adb devices`. Put Flutter on PATH.
+On Windows, set `PYTHONIOENCODING=utf-8`.
 
 ```sh
-poetry run flet build apk
-poetry run flet-android-notifications-patch --project-root build/flutter
-cd build/flutter
-flutter build apk --release
-adb install -r build/app/outputs/flutter-apk/app-release.apk
+poetry install -E dev
+poetry run python build_android.py
+adb install -r build/apk/trebnic.apk
 ```
 
-Continue after a missing-desugaring failure only; fix other build errors first.
-Reapply patches after regeneration. Export data before upgrading older builds;
-import afterward. New builds use persistent storage. Don't uninstall.
+Export older data before upgrading and import afterward. Reinstall with `-r` to retain storage.
+To regenerate the included cryptography wheels on Linux, run `bash android/build_wheels.sh` with NDK r27d, Rust 1.100.1 and uv 0.13.10.
 
 ## Chat recurrence
 
