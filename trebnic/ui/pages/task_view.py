@@ -5,6 +5,8 @@ from typing import Callable, Dict, Any, Optional
 from config import (
     COLORS,
     BORDER_RADIUS,
+    MOBILE_VERTICAL_TRIM,
+    PADDING_4XL,
     NavItem,
     TaskFilter,
     DURATION_SLIDER_STEP,
@@ -112,7 +114,7 @@ class TasksView:
                 spacing=SPACING_LG,
             ),
             alignment=ft.Alignment(0, 0),
-            padding=ft.Padding.only(top=40, left=10, right=10, bottom=10),
+            padding=ft.Padding.only(top=PADDING_4XL, left=10, right=10, bottom=10),
             visible=False,
         )
 
@@ -630,6 +632,8 @@ class TasksView:
 
         if show_empty:
             icon, title, subtitle = self._get_empty_state_content()
+            trim = MOBILE_VERTICAL_TRIM if self.state.is_mobile and icon == ft.Icons.CHECK_CIRCLE_OUTLINE else 0
+            self.empty_state.padding.top = PADDING_4XL - trim
             self._empty_icon.name = icon
             self._empty_title.value = title
             self._empty_subtitle.value = subtitle

@@ -8,8 +8,8 @@ logger = logging.getLogger(__name__)
 _pending_cleanup = None
 
 from config import (
-    COLORS, MOBILE_BREAKPOINT, NavItem, PageType, FONT_SIZE_LG,
-    SPACING_XS, SPACING_LG, PADDING_SM, PADDING_2XL, PADDING_3XL,
+    COLORS, MOBILE_BREAKPOINT, MOBILE_VERTICAL_TRIM, HEADER_CONTENT_GAP, NavItem, PageType, FONT_SIZE_LG,
+    SPACING_XS, PADDING_SM, PADDING_2XL, PADDING_3XL,
 )
 from database import db
 from events import event_bus, AppEvent, Subscription
@@ -612,14 +612,10 @@ class TrebnicApp:
             expand=True,
             bgcolor=COLORS["bg"],
             alignment=ft.Alignment(-1, -1),
-            padding=PADDING_3XL,
+            padding=ft.Padding.all(PADDING_3XL),
             content=ft.Column(
                 alignment=ft.MainAxisAlignment.START,
-                controls=[
-                    self.header,
-                    ft.Divider(height=SPACING_LG, color="transparent"),
-                    self.page_content,
-                ],
+                controls=[self.header, self.page_content],
                 expand=True,
             ),
         )
@@ -658,13 +654,13 @@ class TrebnicApp:
         )
 
         self.page.on_resize = self._handle_resize
+        self._apply_responsive_layout()
         self.page.add(
             ft.SafeArea(
                 content=ft.Stack([main_row, self.timer_widget], expand=True),
                 expand=True,
             )
         )
-        self._handle_resize()
         self.page.run_task(self.update_content)
         self.tasks_view.refresh()
 
@@ -674,11 +670,16 @@ class TrebnicApp:
             self.snack.show(self._pending_error, COLORS["danger"])
             self._pending_error = None
 
-    def _handle_resize(self, e: Optional[ft.ControlEvent] = None) -> None:
-        """Handle window resize events."""
+    def _apply_responsive_layout(self) -> None:
         is_mobile = (self.page.width or 800) < MOBILE_BREAKPOINT
+        trim = MOBILE_VERTICAL_TRIM if is_mobile else 0
+        self.main_area.padding.top = PADDING_3XL - trim
+        self.main_area.content.spacing = HEADER_CONTENT_GAP - trim
         self.nav_manager.handle_resize(is_mobile)
         self.tasks_view.set_mobile(is_mobile)
+
+    def _handle_resize(self, e: Optional[ft.ControlEvent] = None) -> None:
+        self._apply_responsive_layout()
         self.tasks_view.refresh()
         self.page.update()
 
