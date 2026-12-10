@@ -48,7 +48,7 @@ class TaskTile:
                             overflow=ft.TextOverflow.ELLIPSIS),
             border=ft.Border(left=accent, top=outline, right=outline, bottom=outline),
             bgcolor=COLORS["input_bg"], padding=ft.Padding.symmetric(horizontal=6, vertical=2),
-            max_width=132 if self.state.is_mobile else 240, tooltip=label,
+            margin=ft.Margin.only(right=4), max_width=132 if self.state.is_mobile else 240, tooltip=label,
             on_click=lambda _: event_bus.emit(AppEvent.TASK_ASSIGN_PROJECT_REQUESTED, self.task),
         )
 
@@ -62,15 +62,16 @@ class TaskTile:
         tags = []
         if show_project or (due and not today_in_today_view):
             tags.append(ft.Container(
-                min_width=64, padding=ft.Padding.symmetric(horizontal=2, vertical=2),
-                content=ft.Text(due or t("none_date"), size=11, color=COLORS["done_text"], no_wrap=True),
+                min_width=58, padding=ft.Padding.symmetric(vertical=2),
+                content=ft.Text(due or t("none_date"), size=11, color=COLORS["done_text"],
+                                text_align=ft.TextAlign.END, no_wrap=True),
                 on_click=None if self.is_done else lambda _: event_bus.emit(
                     AppEvent.TASK_DATE_PICKER_REQUESTED, self.task),
             ))
         if show_project:
             tags.append(self._project_tag())
         tags.append(self._time_summary())
-        return ft.Row(tags, spacing=4, wrap=False, scroll=ft.ScrollMode.HIDDEN)
+        return ft.Row(tags, spacing=6, wrap=False, scroll=ft.ScrollMode.HIDDEN)
 
     def _menu(self) -> ft.PopupMenuButton:
         items = []
