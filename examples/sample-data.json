@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "projects": [
+    {"id": "demo-pottery", "name": "Atelier de ceramică", "icon": "🏺", "color": "#ad8627"},
+    {"id": "demo-exhibit", "name": "Expoziție de machete", "icon": "🏛️", "color": "#859bff"}
+  ],
+  "tasks": [
+    {"id": 1, "title": "Etichetează mostrele de glazură", "project_id": "demo-pottery", "estimated_seconds": 900, "spent_seconds": 0, "is_done": 0, "due_date": "2031-02-05"},
+    {"id": 2, "title": "Fotografiază macheta farului", "project_id": "demo-exhibit", "estimated_seconds": 1200, "spent_seconds": 1500, "is_done": 1, "due_date": "2031-02-03", "completed_at": "2031-02-04T11:25:00"}
+  ],
+  "time_entries": [
+    {"id": 1, "task_id": 2, "start_time": "2031-02-04T11:00:00", "end_time": "2031-02-04T11:25:00"}
+  ],
+  "daily_notes": [],
+  "settings": {}
+}

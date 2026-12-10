@@ -80,13 +80,13 @@ def test_navigation_drops_hidden_project_filter(view):
     assert not view.state.selected_projects
 
 
-def test_mobile_task_has_direct_play_and_no_redundant_tags(view):
+def test_mobile_task_keeps_direct_play_and_project_assignment(view):
     task = Task("Example",0,900,None,date.today(),id=1)
     tile = TaskTile(task,False,view.state).build()
-    row,summary = tile.content.controls
+    row, tags, summary = tile.content.controls
     assert "15 min" in summary.value
     assert any(isinstance(c,ft.IconButton) and c.icon == ft.Icons.PLAY_ARROW for c in row.controls)
-    assert TaskTile(task, False, view.state).display.due_date_display not in summary.value
+    assert tags.controls[1].on_click is not None
 
 
 def test_stop_is_an_explicit_button_and_short_time_is_visible():

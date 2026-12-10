@@ -802,3 +802,16 @@ class TestImportData:
         t = [t for t in tasks if t.title == "Nullable"]
         assert len(t) == 1
         assert t[0].due_date is None
+
+async def test_import_bundled_example(api):
+    import json
+    from pathlib import Path
+
+    sample = Path(__file__).resolve().parents[1] / "examples/sample-data.json"
+    await api.import_data(json.loads(sample.read_text(encoding="utf-8")))
+    data = await api.export_data()
+    assert len(data["projects"]) == len(data["tasks"]) == 2
+    assert {task["project_id"] for task in data["tasks"]} == {p["id"] for p in data["projects"]}
+    completed, = [task for task in data["tasks"] if task["is_done"]]
+    entry, = data["time_entries"]
+    assert entry["task_id"] == completed["id"] and completed["spent_seconds"] == 1500

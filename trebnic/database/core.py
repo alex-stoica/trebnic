@@ -1,4 +1,5 @@
 import aiosqlite
+from project_colors import reconcile_colors
 import asyncio
 import json
 import sqlite3
@@ -158,6 +159,12 @@ class DatabaseCore:
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
         """Handle schema migrations for existing databases."""
         try:
+            projects = [dict(row) for row in await conn.execute_fetchall("SELECT id,color FROM projects ORDER BY rowid")]
+            original = {p["id"]: p["color"] for p in projects}
+            reconcile_colors(projects)
+            await conn.executemany("UPDATE projects SET color=? WHERE id=?",
+                                   [(p["color"], p["id"]) for p in projects if p["color"] != original[p["id"]]])
+            await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_color ON projects(color COLLATE NOCASE)")
             async with conn.execute("PRAGMA table_info(tasks)") as cursor:
                 cols = [r[1] async for r in cursor]
 

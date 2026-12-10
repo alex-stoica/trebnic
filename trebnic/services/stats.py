@@ -1,5 +1,5 @@
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from typing import List, Optional, Dict, Any
 
@@ -27,6 +27,37 @@ class ProjectStats:
 
 
 @dataclass
+class EstimateDifference:
+    count: int
+    mean_seconds: float
+    mean_percent: float
+
+
+@dataclass
+class TaskRecord:
+    task_id: Optional[int]
+    title: str
+    estimated_seconds: int
+    spent_seconds: int
+
+
+@dataclass
+class OutcomeStats:
+    failed: int
+    success_percent: Optional[float]
+    average_delay_days: Optional[float]
+    dated_completions: int
+    comparable_estimates: int
+    exact_estimates: int
+    underestimated: EstimateDifference
+    overestimated: EstimateDifference
+    largest_completed_estimate: Optional[TaskRecord]
+    largest_failed_estimate: Optional[TaskRecord]
+    most_work_completed: Optional[TaskRecord]
+    most_work_failed: Optional[TaskRecord]
+
+
+@dataclass
 class OverallStats:
     """Overall user statistics."""
     total_tasks_completed: int
@@ -34,9 +65,52 @@ class OverallStats:
     total_time_tracked_seconds: int
     avg_estimation_accuracy: float  # percentage: actual/estimated * 100
     tasks_with_estimates: int
-    # Placeholder for future: postponement stats
-    # total_postponements: int = 0
-    # avg_postponements_per_task: float = 0.0
+    outcomes: OutcomeStats
+
+
+def _estimate(task: Task) -> int:
+    return task.estimated_seconds if task.initial_estimated_seconds is None else task.initial_estimated_seconds
+
+
+def _difference(gaps: list[tuple[int, int]]) -> EstimateDifference:
+    if not gaps:
+        return EstimateDifference(0, 0, 0)
+    return EstimateDifference(len(gaps), sum(gap for gap, _ in gaps) / len(gaps),
+                              sum(100 * gap / estimate for gap, estimate in gaps) / len(gaps))
+
+
+def _largest(tasks, measure) -> Optional[TaskRecord]:
+    task = max((t for t in tasks if measure(t) > 0),
+               key=lambda t: (measure(t), -(t.id or 0)), default=None)
+    return TaskRecord(task.id, task.title, _estimate(task), task.spent_seconds) if task else None
+
+
+def _outcomes(completed, failed) -> OutcomeStats:
+    under, over, delays = [], [], []
+    exact = 0
+    for task in completed:
+        if task.completed_at and task.due_date:
+            delays.append(max(0, (task.completed_at.date() - task.due_date).days))
+        estimate = _estimate(task)
+        if estimate <= 0 or task.spent_seconds <= 0:
+            continue
+        gap = task.spent_seconds - estimate
+        if gap > 0:
+            under.append((gap, estimate))
+        elif gap < 0:
+            over.append((-gap, estimate))
+        else:
+            exact += 1
+    closed = len(completed) + len(failed)
+    return OutcomeStats(
+        failed=len(failed), success_percent=100 * len(completed) / closed if closed else None,
+        average_delay_days=sum(delays) / len(delays) if delays else None, dated_completions=len(delays),
+        comparable_estimates=len(under) + len(over) + exact, exact_estimates=exact,
+        underestimated=_difference(under), overestimated=_difference(over),
+        largest_completed_estimate=_largest(completed, _estimate), largest_failed_estimate=_largest(failed, _estimate),
+        most_work_completed=_largest(completed, lambda t: t.spent_seconds),
+        most_work_failed=_largest(failed, lambda t: t.spent_seconds),
+    )
 
 
 def _completion_day(task: Task) -> Optional[date]:
@@ -73,7 +147,8 @@ class StatsService:
         time_entries: List[Dict],
     ) -> OverallStats:
         """Calculate overall statistics across all tasks."""
-        done_tasks = [task for task in done_tasks if not task.is_failed]
+        failed = [task for task in done_tasks if task.is_failed and not task.is_draft]
+        done_tasks = [task for task in done_tasks if not task.is_failed and not task.is_draft]
         total_completed = len(done_tasks)
         total_pending = len(tasks)
 
@@ -115,6 +190,7 @@ class StatsService:
             total_time_tracked_seconds=total_tracked,
             avg_estimation_accuracy=avg_accuracy,
             tasks_with_estimates=len(tasks_with_estimation),
+            outcomes=_outcomes(done_tasks, failed),
         )
 
     def calculate_daily_stats(
@@ -310,6 +386,7 @@ class StatsService:
                 "avg_estimation_accuracy_percent": round(overall.avg_estimation_accuracy, 2),
                 "tasks_with_estimates": overall.tasks_with_estimates,
                 "longest_completion_streak_days": streak,
+                "outcomes": asdict(overall.outcomes),
             },
             "projects": [
                 {

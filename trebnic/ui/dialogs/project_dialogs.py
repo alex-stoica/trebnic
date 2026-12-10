@@ -29,6 +29,8 @@ from config import (
     PADDING_LG,
     PADDING_XL,
 )
+from project_colors import available_color, color_key
+from ui.components.project_controls import project_edge
 from models.entities import AppState, Project
 from services.project_service import ProjectService
 from services.state_manager import StateManager
@@ -137,12 +139,14 @@ class ColorPickerController:
         state: ColorPickerState,
         on_confirm: Callable[[str], None],
         on_back: Callable[[], None],
+        used_colors=(),
     ) -> None:
         self.page = page
         self.state = state
         self.on_confirm = on_confirm
         self.on_back = on_back
         self._color_list: Optional[ft.ListView] = None
+        self._used = {color_key(color) for color in used_colors}
 
     def _on_color_tap(self, color_value: str) -> None:
         """Handle color selection - immediately confirms."""
@@ -152,7 +156,10 @@ class ColorPickerController:
     def build_content(self) -> ft.Container:
         """Build the color picker content."""
         opts = []
-        for c in PROJECT_COLORS:
+        options = [c for c in PROJECT_COLORS if color_key(c["value"]) not in self._used]
+        if all(color_key(c["value"]) != color_key(self.state.current_color) for c in options):
+            options.append({"name": "", "value": self.state.current_color})
+        for c in options:
             color_circle = ft.Container(
                 width=ICON_SIZE_XL,
                 height=ICON_SIZE_XL,
@@ -162,7 +169,8 @@ class ColorPickerController:
             row = ft.Row(
                 [
                     color_circle,
-                    ft.Text(c["name"], size=FONT_SIZE_LG, expand=True),
+                    ft.Text(t("color_" + c["name"].lower().replace(" ", "_")) if c["name"] else c["value"],
+                            size=FONT_SIZE_LG, expand=True),
                 ],
                 spacing=SPACING_XL,
             )
@@ -238,7 +246,7 @@ class ProjectDialogs:
             self.state.editing_project_id = None
             self._name_field.value = ""
             self._icon = PROJECT_ICONS[0]
-            self._color = PROJECT_COLORS[0]["value"]
+            self._color = available_color(p.color for p in self.state.projects)
 
         self._icon_display.value = self._icon
         self._color_display.bgcolor = self._color
@@ -314,17 +322,18 @@ class ProjectDialogs:
         """Show or update the main project dialog."""
         content = self._build_main_content()
         title = t("edit_project") if self.state.editing_project_id else t("create_new_project")
+        heading = ft.Container(content=ft.Text(title), border=project_edge(self._color), padding=ft.Padding.only(left=10))
         actions = self._build_main_actions()
 
         if self._dialog is not None:
-            self._dialog.title = ft.Text(title)
+            self._dialog.title = heading
             self._dialog.content = ft.Container(width=DIALOG_WIDTH_MD, content=content)
             self._dialog.actions = actions
             self._dialog.update()
         else:
             self._dialog = ft.AlertDialog(
                 modal=True,
-                title=ft.Text(title),
+                title=heading,
                 content=ft.Container(width=DIALOG_WIDTH_MD, content=content),
                 actions=actions,
                 actions_alignment=ft.MainAxisAlignment.END,
@@ -373,6 +382,7 @@ class ProjectDialogs:
             self.page.update()
 
         controller = ColorPickerController(
+            used_colors=(p.color for p in self.state.projects if p.id != self.state.editing_project_id),
             page=self.page,
             state=state,
             on_confirm=on_confirm,
@@ -421,7 +431,7 @@ class ProjectDialogs:
 
             self._name_field.value = ""
             self._icon = PROJECT_ICONS[0]
-            self._color = PROJECT_COLORS[0]["value"]
+            self._color = available_color(p.color for p in self.state.projects)
             self._icon_display.value = self._icon
             self._color_display.bgcolor = self._color
             self.state.editing_project_id = None

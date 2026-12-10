@@ -29,6 +29,7 @@ from i18n import t
 from models.entities import AppState, TimeEntry, Task
 from services.logic import TaskService
 from services.time_entry_service import TimeEntryService
+from ui.components.project_controls import project_edge, project_label
 from ui.formatters import TimeFormatter
 from ui.helpers import SnackService, accent_btn, danger_btn
 from ui.dialogs.base import open_dialog
@@ -388,7 +389,7 @@ class TimeEntriesView:
 
         project_color = project.color if project else COLORS["unassigned"]
         project_icon = project.icon if project else "📋"
-        project_name = project.name if project else t("no_project")
+        project_name = project_label(project) if project else t("no_project")
 
         start_str = self._format_time(entry.start_time)
         end_str = self._format_time(entry.end_time) if entry.end_time else t("now")
@@ -472,7 +473,8 @@ class TimeEntriesView:
                         spacing=SPACING_XS,
                         tight=True,
                     ),
-                    bgcolor=project_color,
+                    bgcolor=COLORS["input_bg"],
+                    border=project_edge(project_color) if project else None,
                     padding=ft.Padding.symmetric(horizontal=PADDING_MD, vertical=2),
                     border_radius=10,
                 ),
@@ -915,7 +917,7 @@ class TimeEntriesView:
 
         project = self.state.get_project_by_id(task.project_id) if task else None
         project_icon = project.icon if project else "📋"
-        project_name = project.name if project else t("no_project")
+        project_name = project_label(project) if project else t("no_project")
         project_color = project.color if project else COLORS["unassigned"]
 
         subheader = ft.Container(

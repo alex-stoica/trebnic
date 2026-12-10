@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiosqlite
+from project_colors import available_color
 
 from database.helpers import (
     DatabaseError,
@@ -23,7 +24,7 @@ class RecordsMixin:
     # Projects
     # ========================================================================
 
-    async def save_project(self, p: Dict[str, str]) -> None:
+    async def save_project(self, p: Dict[str, str]) -> str:
         # Guard against saving locked placeholder data
         if p.get("name") == LOCKED_PLACEHOLDER:
             raise LockedDataWriteError(
@@ -32,14 +33,21 @@ class RecordsMixin:
             )
 
         try:
-            # Encrypt project name
-            name = _encrypt_field(p["name"])
             async with self._get_connection() as conn:
-                await conn.execute(
-                    "INSERT OR REPLACE INTO projects (id,name,icon,color) VALUES (?,?,?,?)",
-                    (p["id"], name, p["icon"], p["color"])
-                )
-                await conn.commit()
+                name = _encrypt_field(p["name"])
+                rows = await conn.execute_fetchall("SELECT color FROM projects WHERE id<>?", (p["id"],))
+                color = available_color((row[0] for row in rows), p.get("color"))
+                try:
+                    await conn.execute(
+                        "INSERT INTO projects (id,name,icon,color) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                        "name=excluded.name, icon=excluded.icon, color=excluded.color",
+                        (p["id"], name, p["icon"], color)
+                    )
+                    await conn.commit()
+                except BaseException:
+                    await conn.rollback()
+                    raise
+            return color
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error saving project: {e}")
             raise DatabaseError(f"Failed to save project: {e}") from e

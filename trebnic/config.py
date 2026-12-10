@@ -105,11 +105,13 @@ PROJECT_COLORS = [
     {"name": "Green", "value": "#4caf50"},
     {"name": "Orange", "value": "#ff9800"},
     {"name": "Purple", "value": "#9c27b0"},
-    {"name": "Red", "value": "#f44336"},
+    {"name": "Ruby", "value": "#a21846"},
+    {"name": "Ferrari Red", "value": "#ff2800"},
     {"name": "Teal", "value": "#009688"},
     {"name": "Pink", "value": "#e91e63"},
     {"name": "Indigo", "value": "#3f51b5"},
     {"name": "Amber", "value": "#ffc107"},
+    {"name": "Mustard", "value": "#ad8627"},
     {"name": "Cyan", "value": "#00bcd4"},
     {"name": "Deep Orange", "value": "#ff5722"},
     {"name": "Forest", "value": "#2e7d32"},
@@ -118,6 +120,13 @@ PROJECT_COLORS = [
     {"name": "Lime", "value": "#8bc34a"},
     {"name": "Yellow", "value": "#eefa47"},
     {"name": "Maroon", "value": "#672A0E"},
+    {"name": "Lavender", "value": "#b39ddb"},
+    {"name": "Coral", "value": "#ff806b"},
+    {"name": "Mint", "value": "#79d9b6"},
+    {"name": "Periwinkle", "value": "#859bff"},
+    {"name": "Sand", "value": "#e6c28a"},
+    {"name": "Silver", "value": "#c0c0c0"},
+    {"name": "OpenAI Jade", "value": "#0ea982"},
 ]
 
 # ============================================================================

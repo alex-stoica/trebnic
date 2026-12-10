@@ -45,3 +45,8 @@ credentials.py
 uv.lock
 flutter_build_log.txt
 *.log
+
+# Local databases and backups
+*.sqlite
+trebnic_backup*.json
+trebnic-backup*.json

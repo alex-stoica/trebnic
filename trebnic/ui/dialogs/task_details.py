@@ -7,6 +7,7 @@ from database import DatabaseError
 from events import AppEvent, event_bus
 from i18n import t
 from services.crypto import LOCKED_PLACEHOLDER
+from ui.components.project_controls import project_dropdown
 from ui.formatters import TimeFormatter
 
 
@@ -19,9 +20,7 @@ class TaskDetailsPanel:
             hint_text=t("not_estimated"), keyboard_type=ft.KeyboardType.NUMBER, expand=True)
         self.due = task.due_date
         self.due_button = ft.TextButton(self._due_label(), icon=ft.Icons.CALENDAR_TODAY, on_click=self.pick_date)
-        self.project = ft.Dropdown(label=t("assign_to_project"), value=task.project_id or "",
-            options=[ft.DropdownOption(key="", text=t("no_project"))] +
-                    [ft.DropdownOption(key=p.id, text=p.name) for p in state.projects])
+        self.project = project_dropdown(state.projects, task.project_id)
         self.notes = ft.TextField(label=t("details_notes"), value=task.notes, multiline=True,
             min_lines=3, max_lines=6, hint_text=t("details_notes_hint"))
         self.repeat = ft.Switch(label=t("details_repeat"), value=task.recurrent, on_change=self.change_repeat)

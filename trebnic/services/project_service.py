@@ -1,10 +1,26 @@
+import re
 import uuid
 from typing import Optional
 
 from database import db
+from services.crypto import LOCKED_PLACEHOLDER
 from i18n import t
 from models.entities import AppState, Project
 from registry import registry, Services
+
+
+def suggest_project(task, state):
+    if task.project_id or task.title == LOCKED_PLACEHOLDER:
+        return None
+    title = task.title.strip().casefold()
+    prefix = re.split(r"\s+[—–-]\s+|:\s+", title, maxsplit=1)[0]
+    projects = {p.id: p for p in state.projects if p.name != LOCKED_PLACEHOLDER}
+    for project in projects.values():
+        if prefix == project.name.strip().casefold():
+            return project
+    matches = {other.project_id for other in (*state.tasks, *state.done_tasks)
+               if other.project_id in projects and other.title.strip().casefold() == title}
+    return projects[matches.pop()] if len(matches) == 1 else None
 
 
 class ProjectService:
@@ -35,7 +51,7 @@ class ProjectService:
 
     async def save_project(self, project: Project) -> None:
         """Save a project to the database."""
-        await db.save_project(project.to_dict())
+        project.color = await db.save_project(project.to_dict())
 
     async def delete_project(self, project_id: str) -> int:
         """Delete a project and all its tasks.

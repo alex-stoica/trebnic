@@ -1,6 +1,7 @@
 import logging
 
 import flet as ft
+from ui.components.project_controls import project_edge
 from datetime import date, timedelta
 from typing import Callable, List, Optional, Set, Tuple
 
@@ -122,6 +123,7 @@ class CalendarView:
                     color=COLORS["done_text"],
                 ),
                 bgcolor=COLORS["done_bg"],
+                border=project_edge(color) if project else None,
                 padding=ft.Padding.symmetric(horizontal=4, vertical=2),
                 border_radius=4,
                 margin=ft.Margin.only(bottom=2),
@@ -133,9 +135,9 @@ class CalendarView:
                 size=chip_text_size,
                 max_lines=3,
                 overflow=ft.TextOverflow.ELLIPSIS,
-                color=COLORS["white"],
             ),
-            bgcolor=color,
+            bgcolor=COLORS["input_bg"],
+            border=project_edge(color) if project else None,
             padding=ft.Padding.symmetric(horizontal=4, vertical=2),
             border_radius=4,
             margin=ft.Margin.only(bottom=2),

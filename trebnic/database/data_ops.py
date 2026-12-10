@@ -1,3 +1,4 @@
+from project_colors import reconcile_colors
 import json
 import sqlite3
 import logging
@@ -120,6 +121,8 @@ class DataOpsMixin:
                     "DELETE FROM tasks; DELETE FROM projects; DELETE FROM daily_notes; "
                     "DELETE FROM settings;"
                 )
+                projects = [dict(p) for p in projects]
+                reconcile_colors(projects)
                 # Projects (string IDs, use save_project logic inline)
                 for p in projects:
                     name = _encrypt_field(p["name"])

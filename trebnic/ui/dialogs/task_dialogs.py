@@ -28,6 +28,8 @@ from config import (
 from database import DatabaseError
 from models.entities import Task, AppState, TimeEntry
 from services.logic import TaskService
+from services.project_service import suggest_project
+from ui.components.project_controls import project_icon, project_label
 from services.time_entry_service import TimeEntryService
 from ui.formatters import TimeFormatter
 from ui.helpers import accent_btn, danger_btn, SnackService
@@ -424,16 +426,22 @@ class TaskDialogs:
     def assign_project(self, task: Task) -> None:
         def select(pid: Optional[str]) -> None:
             async def _select() -> None:
-                await self.task_service.assign_project(task, pid)
+                try:
+                    await self.task_service.assign_project(task, pid)
+                except DatabaseError:
+                    self.snack.show(t("details_save_failed"))
+                    return
                 p = self.state.get_project_by_id(pid)
-                name = p.name if p else t("unassigned")
+                name = project_label(p) if p else t("no_project")
                 self.snack.show(t("task_assigned_to").replace("{name}", name))
                 close()
+                event_bus.emit(AppEvent.TASK_UPDATED, task)
                 event_bus.emit(AppEvent.REFRESH_UI)
             self.page.run_task(_select)
 
         opts: List[ft.Control] = []
-        for p in self.state.projects:
+        suggested = suggest_project(task, self.state)
+        for p in sorted(self.state.projects, key=lambda project: project != suggested):
             is_sel = task.project_id == p.id
             check_icon = (
                 ft.Icon(ft.Icons.CHECK, color=COLORS["accent"], size=18)
@@ -441,8 +449,9 @@ class TaskDialogs:
             )
             row = ft.Row(
                 [
-                    ft.Text(p.icon, size=18),
-                    ft.Text(p.name, size=14, expand=True),
+                    project_icon(p, 18),
+                    ft.Text(t("project_suggestion").format(name=project_label(p)) if p == suggested else project_label(p),
+                            size=14, expand=True),
                     check_icon,
                 ],
                 spacing=SPACING_XL,
@@ -476,7 +485,7 @@ class TaskDialogs:
 
         content = ft.Container(
             width=DIALOG_WIDTH_SM,
-            content=ft.Column(opts, tight=True, spacing=SPACING_SM),
+            content=ft.Column(opts, tight=True, spacing=SPACING_SM, scroll=ft.ScrollMode.AUTO),
         )
 
         _, close = open_dialog(

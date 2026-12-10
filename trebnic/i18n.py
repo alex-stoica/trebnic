@@ -125,6 +125,49 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
 
     # Navigation
     "inbox": {"en": "Draft", "ro": "La dospit"},
+    "success_rate": {"en": "Success rate", "ro": "Rată de succes"},
+    "closed_counts": {"en": "{done} completed · {failed} failed", "ro": "{done} rezolvate · {failed} eșuate"},
+    "underestimated": {"en": "Underestimated", "ro": "Subestimate"},
+    "overestimated": {"en": "Overestimated", "ro": "Supraestimate"},
+    "estimate_gap": {"en": "{count} · {sign}{time} ({sign}{percent}%) on average", "ro": "{count} · {sign}{time} ({sign}{percent}%) în medie"},
+    "estimate_sample": {"en": "{exact} exact out of {total} completions with an initial estimate and logged time.", "ro": "Estimări exacte · {exact}/{total} dintre treburile rezolvate cu estimare inițială și timp înregistrat."},
+    "average_delay": {"en": "Average delay per completed task", "ro": "Întârziere medie pe treabă rezolvată"},
+    "delay_value": {"en": "{days} days · {count} with dates", "ro": "{days} zile · {count} cu date cunoscute"},
+    "delay_basis": {"en": "Calendar days past the final due date. Early and on-time completions count as zero.", "ro": "Zile calendaristice peste ultima scadență. Treburile rezolvate devreme sau la timp au zero zile întârziere."},
+    "largest_completed": {"en": "Largest completed tasks", "ro": "Cele mai mari treburi rezolvate"},
+    "largest_failed": {"en": "Largest failed tasks", "ro": "Cele mai mari treburi eșuate"},
+    "largest_estimate": {"en": "Largest initial estimate", "ro": "Cea mai mare estimare inițială"},
+    "most_work_logged": {"en": "Most time logged", "ro": "Cel mai mult timp lucrat"},
+    "choose_project": {"en": "Choose project", "ro": "Alege proiectul"},
+    "project_suggestion": {"en": "{name} · suggested", "ro": "{name} · sugerat"},
+    "task_unit": {"en": "task", "ro": "treabă"},
+    "task_with_estimate": {"en": "task with an estimate", "ro": "treabă cu estimare"},
+    "color_blue": {"en": "Blue", "ro": "Albastru"},
+    "color_lavender": {"en": "Lavender", "ro": "Lavandă"},
+    "color_coral": {"en": "Coral", "ro": "Coral"},
+    "color_mint": {"en": "Mint", "ro": "Mentă"},
+    "color_periwinkle": {"en": "Periwinkle", "ro": "Albastru de brebenoc"},
+    "color_sand": {"en": "Sand", "ro": "Nisipiu"},
+    "color_silver": {"en": "Silver", "ro": "Argintiu"},
+    "color_green": {"en": "Green", "ro": "Verde"},
+    "color_orange": {"en": "Orange", "ro": "Portocaliu"},
+    "color_purple": {"en": "Purple", "ro": "Violet"},
+    "color_ruby": {"en": "Ruby red", "ro": "Roșu-rubiniu"},
+    "color_ferrari_red": {"en": "Ferrari red", "ro": "Roșu Ferrari"},
+    "color_mustard": {"en": "Mustard", "ro": "Muștar"},
+    "color_openai_jade": {"en": "OpenAI jade green", "ro": "Verde-jad OpenAI"},
+    "color_teal": {"en": "Teal", "ro": "Verde-albăstrui"},
+    "color_pink": {"en": "Pink", "ro": "Roz"},
+    "color_indigo": {"en": "Indigo", "ro": "Indigo"},
+    "color_amber": {"en": "Amber", "ro": "Chihlimbar"},
+    "color_cyan": {"en": "Cyan", "ro": "Cian"},
+    "color_deep_orange": {"en": "Deep Orange", "ro": "Portocaliu închis"},
+    "color_forest": {"en": "Forest", "ro": "Verde-pădure"},
+    "color_brown": {"en": "Brown", "ro": "Maro"},
+    "color_grey": {"en": "Grey", "ro": "Gri"},
+    "color_lime": {"en": "Lime", "ro": "Verde-lămâie"},
+    "color_yellow": {"en": "Yellow", "ro": "Galben"},
+    "color_maroon": {"en": "Maroon", "ro": "Vișiniu"},
     "today": {"en": "Today", "ro": "Astăzi"},
     "tasks_nav": {"en": "Tasks", "ro": "Treburi"},
     "next": {"en": "Upcoming", "ro": "Viitoare"},
@@ -1004,3 +1047,10 @@ def t(key: str) -> str:
 
     # Last resort: return key
     return key
+
+
+def format_count(value: int, singular_key: str, plural_key: str) -> str:
+    number = abs(value)
+    unit = t(singular_key if number == 1 else plural_key)
+    connector = " de " if get_language() == "ro" and number >= 20 and not 1 <= number % 100 <= 19 else " "
+    return f"{value}{connector}{unit}"

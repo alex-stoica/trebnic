@@ -2,7 +2,7 @@ import flet as ft
 from typing import Optional
 from datetime import date
 
-from config import NavItem, TaskFilter, COLORS, BORDER_RADIUS, SPACING_XS, SPACING_SM, SPACING_MD, PADDING_MD, PADDING_2XL
+from config import NavItem, TaskFilter, COLORS, BORDER_RADIUS, FONT_SIZE_LG, SPACING_XS, SPACING_SM, SPACING_MD, PADDING_2XL
 from events import event_bus, AppEvent
 from i18n import t
 from models.entities import Task, Project, AppState
@@ -37,81 +37,39 @@ class TaskTile:
         elif not self.is_done and e.control.value:
             event_bus.emit(AppEvent.TASK_COMPLETE_REQUESTED, self.task)
 
-    def _build_project_tag_content(self) -> ft.Control:
-        """Build the project tag content, showing lock icon if project name is locked."""
-        is_project_locked = self.display.project_name == LOCKED_PLACEHOLDER
-        if is_project_locked:
-            return ft.Row(
-                [
-                    ft.Icon(ft.Icons.LOCK, color=COLORS["white"], size=10),
-                    ft.Text(t("encrypted"), size=10, color=COLORS["white"], italic=True),
-                ],
-                spacing=SPACING_SM,
-                tight=True,
-            )
-        return ft.Row(
-            [
-                ft.Text(self.display.project_icon, size=10),
-                ft.Text(self.display.project_name, size=10, color=COLORS["white"]),
-            ],
-            spacing=SPACING_SM,
-            tight=True,
+    def _project_tag(self) -> ft.Container:
+        name = self.display.project_name
+        locked = name == LOCKED_PLACEHOLDER
+        label = t("encrypted") if locked else name or t("choose_project")
+        outline = ft.BorderSide(1, COLORS["border"])
+        accent = ft.BorderSide(3, self.display.project_color) if name and not locked else outline
+        return ft.Container(
+            content=ft.Text(label, size=12, color=ft.Colors.ON_SURFACE, max_lines=2,
+                            overflow=ft.TextOverflow.ELLIPSIS),
+            border=ft.Border(left=accent, top=outline, right=outline, bottom=outline),
+            bgcolor=COLORS["input_bg"], padding=ft.Padding.symmetric(horizontal=7, vertical=3),
+            expand=True, expand_loose=True,
+            on_click=lambda _: event_bus.emit(AppEvent.TASK_ASSIGN_PROJECT_REQUESTED, self.task),
         )
 
-    def _tags(self) -> ft.Control:
-        is_project_locked = self.display.project_name == LOCKED_PLACEHOLDER
-        if self.is_done:
-            project_display = t("encrypted") if is_project_locked else (self.display.project_name or t("unassigned"))
-            parts = [project_display]
-            if self.display.due_date_display:
-                parts.append(self.display.due_date_display)
-            content = ft.Row(
-                [
-                    ft.Icon(ft.Icons.LOCK, color=COLORS["done_text"], size=10) if is_project_locked else ft.Container(),
-                    ft.Text(" - ".join(parts), size=10, color=COLORS["done_text"]),
-                ],
-                spacing=SPACING_SM,
-                tight=True,
-            ) if is_project_locked else ft.Text(" - ".join(parts), size=10, color=COLORS["done_text"])
-            return ft.Container(
-                content=content,
-                bgcolor=COLORS["done_tag"],
-                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                border_radius=5,
-            )
-
+    def _tags(self) -> ft.Row:
+        show_project = bool(self.display.project_name or self.state.projects)
+        due = self.display.due_date_display
+        today_in_today_view = (
+            not self.is_done and self.state.selected_nav == NavItem.TODAY
+            and self.state.task_filter == TaskFilter.TODAY and self.task.due_date == date.today()
+        )
         tags = []
-        if self.display.project_name:
-            project_tag = ft.Container(
-                content=self._build_project_tag_content(),
-                bgcolor=self.display.project_color,
-                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                border_radius=5,
-                on_click=lambda e: event_bus.emit(AppEvent.TASK_ASSIGN_PROJECT_REQUESTED, self.task),
-                ink=True,
-            )
-            tags.append(project_tag)
-        redundant_today = (
-            self.state.selected_nav == NavItem.TODAY
-            and self.state.task_filter == TaskFilter.TODAY
-            and self.task.due_date == date.today()
-        )
-        if self.display.due_date_display and not redundant_today:
-            due_tag = ft.Container(
-                content=ft.Text(
-                    self.display.due_date_display,
-                    size=10,
-                    color=COLORS["done_text"],
-                ),
-                bgcolor=COLORS["input_bg"],
-                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
-                border_radius=5,
-                on_click=lambda e: event_bus.emit(AppEvent.TASK_DATE_PICKER_REQUESTED, self.task),
-                ink=True,
-            )
-            tags.append(due_tag)
-
-        return ft.Row(tags, spacing=SPACING_MD, tight=True, wrap=True, visible=bool(tags))
+        if show_project or (due and not today_in_today_view):
+            tags.append(ft.Container(
+                width=84, padding=ft.Padding.symmetric(horizontal=4, vertical=2),
+                content=ft.Text(due or t("none_date"), size=11, color=COLORS["done_text"]),
+                on_click=None if self.is_done else lambda _: event_bus.emit(
+                    AppEvent.TASK_DATE_PICKER_REQUESTED, self.task),
+            ))
+        if show_project:
+            tags.append(self._project_tag())
+        return ft.Row(tags, spacing=6, visible=bool(tags))
 
     def _menu(self) -> ft.PopupMenuButton:
         items = []
@@ -208,103 +166,38 @@ class TaskTile:
         title_color = COLORS["done_text"] if self.is_done else None
         bg = COLORS["done_bg"] if self.is_done else COLORS["card"]
 
-        time_txt = self._time_summary()
-
+        mobile = self.state.is_mobile
+        if mobile:
+            cb.width, cb.height = 36, 40
+        header = [cb, self._build_title_row(title_color, title_style, size=14 if mobile else FONT_SIZE_LG)]
         if self.is_done:
-            # Flag a missing completion date so it can be found and fixed from here.
-            missing_completed = self.task.completed_at is None
-            details_btn = ft.IconButton(
-                ft.Icons.EVENT_BUSY if missing_completed else ft.Icons.INFO_OUTLINE,
-                icon_color=COLORS["danger"] if missing_completed else COLORS["grey"],
-                icon_size=18,
-                tooltip=t("missing_completion_date") if missing_completed else t("stats"),
-                on_click=lambda e: event_bus.emit(AppEvent.TASK_STATS_REQUESTED, self.task),
-            )
-            return ft.Container(
-                padding=PADDING_2XL,
-                bgcolor=bg,
-                border_radius=BORDER_RADIUS,
-                content=ft.Row([
-                    cb,
-                    ft.Column(
-                        [
-                            self._build_title_row(title_color, title_style),
-                            self._tags(),
-                            self._time_summary(),
-                        ],
-                        expand=True,
-                        spacing=SPACING_XS,
-                    ),
-                    details_btn,
-                ]),
-            )
+            missing_date = self.task.completed_at is None
+            header.append(ft.IconButton(
+                ft.Icons.EVENT_BUSY if missing_date else ft.Icons.INFO_OUTLINE,
+                icon_color=COLORS["danger"] if missing_date else COLORS["grey"],
+                tooltip=t("missing_completion_date") if missing_date else t("stats"),
+                icon_size=18, width=36 if mobile else None, height=40 if mobile else None,
+                on_click=lambda _: event_bus.emit(AppEvent.TASK_STATS_REQUESTED, self.task),
+            ))
+        else:
+            if not mobile:
+                header.insert(0, ft.Icon(ft.Icons.DRAG_INDICATOR, color=ft.Colors.GREY))
+            header.extend([ft.IconButton(
+                ft.Icons.PLAY_ARROW, icon_color=COLORS["accent"], tooltip=t("start_timer"),
+                width=36 if mobile else None, height=40 if mobile else None,
+                on_click=lambda _: event_bus.emit(AppEvent.TASK_START_TIMER_REQUESTED, self.task),
+            ), self._menu()])
 
-        if self.state.is_mobile:
-            cb.width = 36
-            cb.height = 40
-            summary = self._time_summary()
+        tags = self._tags()
+        summary = self._time_summary()
+        if mobile:
             summary.size = 12
-            parts = []
-            redundant_today = (self.state.selected_nav == NavItem.TODAY
-                and self.state.task_filter == TaskFilter.TODAY and self.task.due_date == date.today())
-            if self.display.due_date_display and not redundant_today:
-                parts.append(self.display.due_date_display)
-            if self.display.project_name:
-                parts.append(t("encrypted") if self.display.project_name == LOCKED_PLACEHOLDER else self.display.project_name)
-            parts.append(summary.value)
-            summary.value = " · ".join(parts)
-            return ft.Container(
-                padding=ft.Padding.symmetric(horizontal=8, vertical=6),
-                bgcolor=bg,
-                border_radius=BORDER_RADIUS,
-                data=self.task,
-                content=ft.Column(
-                    [
-                        ft.Row([
-                            cb,
-                            self._build_title_row(title_color, title_style, size=14),
-                            ft.IconButton(
-                                ft.Icons.PLAY_ARROW,
-                                width=36, height=40, padding=0, icon_size=22,
-                                icon_color=COLORS["accent"],
-                                tooltip=t("start_timer"),
-                                on_click=lambda e: event_bus.emit(AppEvent.TASK_START_TIMER_REQUESTED, self.task),
-                            ),
-                            self._menu(),
-                        ], spacing=2),
-                        summary,
-                    ],
-                    spacing=2,
-                    tight=True,
-                ),
-            )
-
-        # Desktop layout
-        timer_btn = ft.IconButton(
-            ft.Icons.PLAY_ARROW,
-            icon_color=COLORS["accent"],
-            tooltip=t("start_timer"),
-            on_click=lambda e: event_bus.emit(AppEvent.TASK_START_TIMER_REQUESTED, self.task),
-        )
-
+        lines = [ft.Row(header, spacing=2 if mobile else SPACING_MD)]
+        if tags.visible:
+            lines.append(tags)
+        lines.append(summary)
         return ft.Container(
-            padding=PADDING_2XL,
-            bgcolor=bg,
-            border_radius=BORDER_RADIUS,
-            data=self.task,
-            content=ft.Row([
-                ft.Icon(ft.Icons.DRAG_INDICATOR, color=ft.Colors.GREY),
-                cb,
-                ft.Column(
-                    [
-                        self._build_title_row(title_color, title_style),
-                        ft.Row([self._tags()], tight=True),
-                    ],
-                    expand=True,
-                    spacing=SPACING_XS,
-                ),
-                timer_btn,
-                time_txt,
-                self._menu(),
-            ]),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=6) if mobile else PADDING_2XL,
+            bgcolor=bg, border_radius=BORDER_RADIUS, data=self.task,
+            content=ft.Column(lines, spacing=2 if mobile else SPACING_XS, tight=True),
         )

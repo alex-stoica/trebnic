@@ -336,7 +336,7 @@ class TaskActionHandler:
 
     def _on_assign_project(self, task: Task) -> None:
         """Handle task assign project request."""
-        self._on_details(task)
+        self._task_dialogs.assign_project(task)
 
     def _on_date_picker(self, task: Task) -> None:
         """Handle task date picker request."""

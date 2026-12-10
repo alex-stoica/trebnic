@@ -4,7 +4,7 @@ from unittest.mock import Mock, AsyncMock
 import pytest
 from api import TrebnicAPI
 from database import db, DatabaseError
-from models.entities import Task, AppState
+from models.entities import Task, AppState, Project
 from ui.dialogs.task_details import TaskDetailsPanel
 from ui.components.task_tile import TaskTile
 from i18n import set_language
@@ -88,7 +88,7 @@ def test_mobile_pending_and_done_show_time_and_unknown_estimate(language):
         task = Task("Idea",1200,0,None,None,id=1)
         for done in [False, True]:
             tile = TaskTile(task, done, state).build()
-            summary = tile.content.controls[1].controls[-1] if done else tile.content.controls[-1]
+            summary = tile.content.controls[-1]
             assert "20 min" in summary.value
             assert ("Neestimat" if language == "ro" else "Not estimated") in summary.value
     finally:
@@ -106,3 +106,19 @@ async def test_panel_saves_empty_estimate_and_notes(services):
     assert not panel.error.visible
     assert task.estimated_seconds == 0 and task.notes == "Test note"
     page.pop_dialog.assert_called_once()
+
+@pytest.mark.parametrize("mobile", [True, False])
+def test_project_badge_alignment_across_lists(mobile):
+    project = Project("p", "Atelier de ceramică", "P", "#AD8627")
+    state = AppState(is_mobile=mobile, projects=[project])
+    today = date.today()
+    layouts = []
+    for done, due in [(False, today), (False, today - timedelta(days=1)), (True, today), (True, None)]:
+        task = Task("Glaze sample", 0, 900, project.id, due)
+        tile = TaskTile(task, done, state, project).build()
+        date_tag, badge = tile.content.controls[1].controls
+        assert date_tag.content.value and badge.content.value == project.name
+        assert badge.border.left.color == project.color and badge.on_click
+        layouts.append((date_tag.width, badge.border, badge.padding, badge.bgcolor, badge.content.size,
+                        badge.content.color, tile.content.controls[1].spacing))
+    assert layouts[0][0] and all(layout == layouts[0] for layout in layouts)

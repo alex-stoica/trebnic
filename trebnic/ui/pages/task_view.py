@@ -24,6 +24,7 @@ from i18n import t
 from models.entities import AppState
 from services.logic import TaskService
 from ui.helpers import format_duration, accent_btn, SnackService
+from ui.components.project_controls import project_edge, project_icon, project_label
 from ui.components.task_tile import TaskTile
 from ui.presenters.task_presenter import TaskPresenter
 from ui.dialogs.base import open_dialog, create_option_item
@@ -63,6 +64,7 @@ class TasksView:
         self._done_section: ft.Column = None  # Will be set in _build_controls
         self._quick_chips: Optional[ft.Row] = None
         self._quick_due_text: Optional[ft.Text] = None
+        self._quick_project_chip: Optional[ft.PopupMenuButton] = None
         self._quick_project_text: Optional[ft.Text] = None
         self._build_controls()
 
@@ -272,13 +274,16 @@ class TasksView:
         if pid is None:
             return t("no_project")
         p = self.state.get_project_by_id(pid)
-        return p.name if p else t("quick_project")
+        return project_label(p) if p else t("quick_project")
 
     def _refresh_quick_labels(self) -> None:
         if self._quick_due_text is not None:
             self._quick_due_text.value = self._quick_due_label()
         if self._quick_project_text is not None:
             self._quick_project_text.value = self._quick_project_label()
+        if self._quick_project_chip is not None:
+            project = self.state.get_project_by_id(self._resolved_project())
+            self._quick_project_chip.content.border = project_edge(project.color) if project else None
 
     def _set_quick_due(self, value: Any) -> None:
         if value == "custom":
@@ -338,13 +343,15 @@ class TasksView:
         ]
         for p in self.state.projects:
             proj_items.append(
-                create_option_item(ft.Icons.FOLDER, p.name,
-                                   lambda e, pid=p.id: self._set_quick_project(pid), as_popup=True)
+                ft.PopupMenuItem(content=ft.Row([project_icon(p), ft.Text(project_label(p))]),
+                                 on_click=lambda e, pid=p.id: self._set_quick_project(pid))
             )
 
+        self._quick_project_chip = self._chip(ft.Icons.FOLDER_OUTLINED, self._quick_project_text, proj_items)
+        self._refresh_quick_labels()
         return ft.Row(
             [self._chip(ft.Icons.EVENT, self._quick_due_text, due_items),
-             self._chip(ft.Icons.FOLDER_OUTLINED, self._quick_project_text, proj_items),
+             self._quick_project_chip,
              self.details_btn],
             spacing=SPACING_SM, wrap=True,
         )

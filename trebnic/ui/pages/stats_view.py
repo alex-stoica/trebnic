@@ -21,7 +21,7 @@ from config import (
     PADDING_2XL,
 )
 from events import event_bus, AppEvent, Subscription
-from i18n import t
+from i18n import format_count, t
 from models.entities import AppState
 from registry import registry, Services
 from services.stats import stats_service
@@ -155,21 +155,11 @@ class StatsPage:
         # Format time tracked
         time_tracked = seconds_to_time(stats.total_time_tracked_seconds)
 
-        # Format accuracy
-        if stats.avg_estimation_accuracy > 0:
-            accuracy_text = f"{stats.avg_estimation_accuracy:.0f}%"
-            if stats.avg_estimation_accuracy > 100:
-                accuracy_subtitle = t("taking_longer")
-            elif stats.avg_estimation_accuracy < 90:
-                accuracy_subtitle = t("faster_than_estimated")
-            else:
-                accuracy_subtitle = t("on_target")
-        else:
-            accuracy_text = "N/A"
-            accuracy_subtitle = t("no_data_yet")
+        outcomes = stats.outcomes
+        success = "—" if outcomes.success_percent is None else f"{outcomes.success_percent:.1f}%"
 
         # Format streak
-        streak_text = f"{streak} {t('days')}" if streak != 1 else f"1 {t('day')}"
+        streak_text = format_count(streak, "day", "days")
         streak_subtitle = t("best_consecutive_run")
 
         return ft.Column(
@@ -188,7 +178,7 @@ class StatsPage:
                             COLORS["blue"],
                             t("time_tracked"),
                             time_tracked,
-                            f"{stats.tasks_with_estimates} {t('tasks_with_estimates')}",
+                            format_count(stats.tasks_with_estimates, "task_with_estimate", "tasks_with_estimates"),
                         ),
                     ],
                     spacing=SPACING_XL,
@@ -198,9 +188,9 @@ class StatsPage:
                         self._build_stat_card(
                             ft.Icons.ANALYTICS,
                             COLORS["orange"],
-                            t("estimation_accuracy"),
-                            accuracy_text,
-                            accuracy_subtitle,
+                            t("success_rate"),
+                            success,
+                            t("closed_counts").format(done=stats.total_tasks_completed, failed=outcomes.failed),
                         ),
                         self._build_stat_card(
                             ft.Icons.LOCAL_FIRE_DEPARTMENT,
@@ -212,9 +202,45 @@ class StatsPage:
                     ],
                     spacing=SPACING_XL,
                 ),
+                self._build_task_outcomes(stats),
             ],
             spacing=SPACING_XL,
         )
+
+    def _build_task_outcomes(self, stats) -> ft.Container:
+        outcomes = stats.outcomes
+        rows = [ft.Text(t("estimation_accuracy"), size=FONT_SIZE_LG, weight="bold")]
+
+        def metric(label, value):
+            rows.append(ft.Column([ft.Text(t(label), size=FONT_SIZE_BASE, weight="bold"),
+                                   ft.Text(value, size=FONT_SIZE_BASE)], spacing=2))
+
+        for label, group, sign in (("underestimated", outcomes.underestimated, "+"),
+                                   ("overestimated", outcomes.overestimated, "−")):
+            count = format_count(group.count, "task_unit", "tasks")
+            value = t("estimate_gap").format(count=count, sign=sign, percent=f"{group.mean_percent:.1f}",
+                                              time=seconds_to_time(round(group.mean_seconds))) if group.count else count
+            metric(label, value if outcomes.comparable_estimates else t("no_data_yet"))
+        rows.append(ft.Text(t("estimate_sample").format(exact=outcomes.exact_estimates,
+                                                        total=outcomes.comparable_estimates), size=FONT_SIZE_SM))
+        rows.append(ft.Divider())
+        delay = outcomes.average_delay_days
+        value = (t("delay_value").format(days=f"{delay:.1f}", count=outcomes.dated_completions)
+                 if delay is not None else t("no_data_yet"))
+        metric("average_delay", value)
+        rows.append(ft.Text(t("delay_basis"), size=FONT_SIZE_SM))
+        for label, planned, worked in (("largest_completed", outcomes.largest_completed_estimate, outcomes.most_work_completed),
+                                       ("largest_failed", outcomes.largest_failed_estimate, outcomes.most_work_failed)):
+            rows.extend([ft.Divider(), ft.Text(t(label), size=FONT_SIZE_LG, weight="bold")])
+            if planned is None and worked is None:
+                rows.append(ft.Text(t("no_data_yet"), size=FONT_SIZE_BASE))
+                continue
+            if planned:
+                metric("largest_estimate", f"{planned.title} · {seconds_to_time(planned.estimated_seconds)}")
+            if worked:
+                metric("most_work_logged", f"{worked.title} · {seconds_to_time(worked.spent_seconds)}")
+        return ft.Container(content=ft.Column(rows, spacing=SPACING_LG), padding=PADDING_2XL,
+                            bgcolor=COLORS["card"], border_radius=BORDER_RADIUS)
 
     def _get_week_start(self, offset: int = 0) -> date:
         """Get the Monday of the week with given offset (0 = current week)."""
