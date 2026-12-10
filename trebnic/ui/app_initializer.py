@@ -99,7 +99,6 @@ class AppInitializer:
         self._init_navigation()
         self._init_ui_components()
         self._init_timer_controller()
-        self._init_notification_service()
         self._init_task_handler()
         return self.components
 
@@ -280,11 +279,8 @@ class AppInitializer:
             timer_widget=self.components.timer_widget,
         )
 
-    def _init_notification_service(self) -> None:
-        """Initialize the notification service.
-
-        Injects dependencies and starts the scheduler loop for task reminders.
-        """
+    def start_notifications(self) -> None:
+        """Register Android tap replay after the app subscribes."""
         notification_service.inject_dependencies(
             page=self.page,
             async_scheduler=self.page.run_task,

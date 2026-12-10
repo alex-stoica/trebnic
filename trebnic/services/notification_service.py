@@ -34,6 +34,12 @@ RESCHEDULE_STALE_SECONDS = 15 * 60
 _LEGACY_TASK_NUDGE_IDS = (10000, 10001, 10002, 10099)
 
 
+class OverdueDigestResult(Enum):
+    SENT = "overdue_digest_sent"
+    EMPTY = "no_overdue_tasks"
+    FAILED = "test_notification_failed"
+
+
 class NotificationBackend(Enum):
     """Available notification backends."""
     FLET_EXTENSION = "flet_extension"
@@ -597,7 +603,7 @@ class NotificationService:
         style = self._build_inbox_style(due_tasks)
         return title, body, style
 
-    async def _build_overdue_nudge(self, target_date: Optional[date] = None) -> Optional[tuple]:
+    async def _build_overdue_nudge(self, target_date: Optional[date] = None, *, raise_on_error: bool = False) -> Optional[tuple]:
         """Build overdue nudge: tasks with due_date strictly before target_date."""
         target = target_date if target_date is not None else date.today()
         # ``due_date_lte`` is inclusive; subtract one day to get strict-less-than.
@@ -605,6 +611,8 @@ class NotificationService:
         try:
             rows = await db.load_tasks_filtered(is_done=False, due_date_lte=cutoff)
         except DatabaseError:
+            if raise_on_error:
+                raise
             return None
         if not rows:
             return None
@@ -654,13 +662,13 @@ class NotificationService:
             {
                 "id": "task_done",
                 "title": t("notif_action_done"),
-                "shows_user_interface": False,
+                "shows_user_interface": True,
                 "cancel_notification": True,
             },
             {
                 "id": "task_postpone_1d",
                 "title": t("notif_action_postpone"),
-                "shows_user_interface": False,
+                "shows_user_interface": True,
                 "cancel_notification": True,
             },
             {
@@ -947,22 +955,31 @@ class NotificationService:
         """Public method to reschedule digests after settings change."""
         await self._run_reschedule_now()
 
-    async def send_overdue_digest_now(self) -> bool:
-        """Build and immediately deliver the overdue digest using current state.
-
-        Exercises the real overdue path (builder + delivery) instead of the bare
-        delivery-only test. Returns False when there are no overdue tasks so the
-        UI can show a "nothing to send" message rather than an empty notification.
-        """
+    async def send_overdue_digest_now(self) -> OverdueDigestResult:
+        """Report whether there were overdue tasks and the backend accepted their digest."""
         if self._backend == NotificationBackend.NONE:
-            return False
-        built = await self._build_overdue_nudge()
+            return OverdueDigestResult.FAILED
+        try:
+            built = await self._build_overdue_nudge(raise_on_error=True)
+        except DatabaseError:
+            logger.exception("Could not load overdue tasks")
+            return OverdueDigestResult.FAILED
         if built is None:
-            return False
+            return OverdueDigestResult.EMPTY
+        if self._backend == NotificationBackend.FLET_EXTENSION and self._flet_notifications is not None:
+            try:
+                if not await self._flet_notifications.are_notifications_enabled():
+                    return OverdueDigestResult.FAILED
+                channels = await self._flet_notifications.get_notification_channels()
+                if any(c["id"] == "trebnic_reminders" and c["importance"] == 0 for c in channels):
+                    return OverdueDigestResult.FAILED
+            except NotificationError:
+                logger.exception("Could not check notification settings")
+                return OverdueDigestResult.FAILED
         title, body, style = built
         digest_actions = [{"id": "open_tasks", "title": t("notif_action_open")}]
-        await self._deliver_immediate(title, body, actions=digest_actions, style=style)
-        return True
+        sent = await self._deliver_immediate(title, body, actions=digest_actions, style=style)
+        return OverdueDigestResult.SENT if sent else OverdueDigestResult.FAILED
 
     async def show_immediate(
         self,
@@ -1005,8 +1022,8 @@ class NotificationService:
         group_alert_behavior: str = "all",
         visibility: Optional[str] = None,
         category: Optional[str] = None,
-    ) -> None:
-        """Deliver a notification immediately, handling encryption state."""
+    ) -> bool:
+        """Report immediate delivery after applying privacy settings."""
         payload_kind = payload.get("kind") if payload else None
         if self._is_app_locked() and payload_kind != "task_nudge_summary":
             title = t("task_reminder")
@@ -1015,9 +1032,9 @@ class NotificationService:
             style = None
 
         if self._backend == NotificationBackend.PLYER:
-            await self._deliver_plyer_notification(title, body)
+            return await self._deliver_plyer_notification(title, body)
         elif self._backend == NotificationBackend.FLET_EXTENSION:
-            await self._deliver_extension_notification(
+            return await self._deliver_extension_notification(
                 title,
                 body,
                 task_id,
@@ -1034,6 +1051,7 @@ class NotificationService:
                 visibility=visibility,
                 category=category,
             )
+        return False
 
     def set_lock_state_provider(self, provider: Callable[[], bool]) -> None:
         self._lock_state_provider = provider

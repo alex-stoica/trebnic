@@ -29,7 +29,7 @@ from config import (
 from models.entities import AppState
 from database import db, DatabaseError
 from services.logic import TaskService
-from services.notification_service import notification_service, NotificationBackend
+from services.notification_service import notification_service, NotificationBackend, OverdueDigestResult
 from services.settings_service import SettingsService
 from ui.helpers import format_duration, danger_btn, SnackService
 from ui.dialogs.base import open_dialog
@@ -478,11 +478,11 @@ class ProfilePage:
 
             async def _send() -> None:
                 try:
-                    sent = await notification_service.send_overdue_digest_now()
-                    if sent:
-                        self.snack.show(t("overdue_digest_sent"))
+                    result = await notification_service.send_overdue_digest_now()
+                    if result is OverdueDigestResult.FAILED:
+                        self.snack.show(t(result.value), COLORS["danger"])
                     else:
-                        self.snack.show(t("no_overdue_tasks"))
+                        self.snack.show(t(result.value))
                 except (OSError, RuntimeError, ValueError) as ex:
                     self.snack.show(f"Error: {ex}", COLORS["danger"])
             self.page.run_task(_send)

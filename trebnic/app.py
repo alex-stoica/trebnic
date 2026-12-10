@@ -53,8 +53,6 @@ class TrebnicApp:
         # Sync timer on app resume (Android screen-off suspends event loop, losing ticks)
         self.page.on_app_lifecycle_state_change = self._on_app_lifecycle_state_change
 
-        # Initialize auth and check if unlock needed
-        self.page.run_task(self._init_auth)
 
     def __getattr__(self, name: str) -> Any:
         """Delegate attribute lookups to _components to avoid duplicating all fields."""
@@ -688,5 +686,9 @@ async def create_app(page: ft.Page) -> TrebnicApp:
     """Initialize after prior cleanup finishes."""
     if _pending_cleanup is not None:
         await asyncio.wrap_future(_pending_cleanup)
-    components = await AppInitializer(page).initialize()
-    return TrebnicApp(page, components)
+    initializer = AppInitializer(page)
+    components = await initializer.initialize()
+    app = TrebnicApp(page, components)
+    await app._init_auth()
+    initializer.start_notifications()
+    return app

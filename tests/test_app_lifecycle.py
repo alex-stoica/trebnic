@@ -43,6 +43,8 @@ async def test_reopen_waits_for_old_page_cleanup(monkeypatch):
     initializer.initialize = AsyncMock(return_value="components")
     monkeypatch.setattr(app, "AppInitializer", Mock(return_value=initializer))
     constructor = Mock()
+    constructor.return_value._init_auth = AsyncMock()
+    initializer.start_notifications.side_effect = lambda: constructor.return_value._init_auth.assert_awaited_once()
     monkeypatch.setattr(app, "TrebnicApp", constructor)
     page = Mock()
     opening = asyncio.create_task(app.create_app(page))
@@ -52,3 +54,4 @@ async def test_reopen_waits_for_old_page_cleanup(monkeypatch):
     await opening
     initializer.initialize.assert_awaited_once()
     constructor.assert_called_once_with(page, "components")
+    initializer.start_notifications.assert_called_once()

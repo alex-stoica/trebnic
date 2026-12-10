@@ -10,7 +10,9 @@ import pytest
 
 from i18n import t
 from models.entities import Task
-from services.notification_service import FletAndroidNotifications, NotificationService, db
+from services.notification_service import (
+    FletAndroidNotifications, NotificationBackend, NotificationService, OverdueDigestResult, db,
+)
 
 
 @pytest.fixture
@@ -41,9 +43,7 @@ def test_task_nudge_actions_shape(svc: NotificationService) -> None:
     actions = svc._task_nudge_actions()
     ids = [a["id"] for a in actions]
     assert ids == ["task_done", "task_postpone_1d", "task_start"]
-    assert actions[0]["shows_user_interface"] is False
-    assert actions[1]["shows_user_interface"] is False
-    assert actions[2]["shows_user_interface"] is True
+    assert all(action["shows_user_interface"] for action in actions)
     assert actions[2]["title"] == t("notif_action_start")
     for a in actions:
         assert a["cancel_notification"] is True
@@ -257,6 +257,55 @@ async def test_immediate_digest_reaches_extension(svc, bridge):
 async def test_native_failure_is_not_reported_as_delivery(svc, bridge):
     bridge.return_value = "error:permission denied"
     assert not await svc._deliver_extension_notification("Trebnic", "Test")
+
+
+@pytest.mark.parametrize("enabled,channels,reply,expected", [
+    ("true", "[]", "ok", OverdueDigestResult.SENT),
+    ("true", "[]", "error:permission denied", OverdueDigestResult.FAILED),
+    ("false", "[]", "ok", OverdueDigestResult.FAILED),
+    ("true", '[{"id":"trebnic_reminders","importance":0}]', "ok", OverdueDigestResult.FAILED),
+])
+async def test_manual_overdue_digest_reports_delivery(svc, bridge, monkeypatch, enabled, channels, reply, expected):
+    svc._backend = NotificationBackend.FLET_EXTENSION
+    monkeypatch.setattr(svc, "_build_overdue_nudge", AsyncMock(return_value=("Trebnic", "Overdue", None)))
+    replies = {"are_notifications_enabled": enabled, "get_notification_channels": channels,
+               "show_notification": reply}
+    bridge.side_effect = lambda method_name, **kwargs: replies[method_name]
+    assert await svc.send_overdue_digest_now() is expected
+    methods = [call.kwargs["method_name"] for call in bridge.await_args_list]
+    assert ("show_notification" in methods) == (enabled == "true" and channels == "[]")
+
+
+async def test_manual_overdue_digest_distinguishes_empty_from_read_error(svc, bridge, monkeypatch):
+    from database import DatabaseError
+
+    svc._backend = NotificationBackend.FLET_EXTENSION
+    monkeypatch.setattr(db, "load_tasks_filtered", AsyncMock(side_effect=[[], DatabaseError("read failed")]))
+    assert await svc.send_overdue_digest_now() is OverdueDigestResult.EMPTY
+    assert await svc.send_overdue_digest_now() is OverdueDigestResult.FAILED
+    bridge.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action_id", ["task_done", "task_postpone_1d"])
+async def test_foreground_notification_action_updates_task(services, svc, monkeypatch, action_id):
+    import app
+    from api import TrebnicAPI
+    from events import AppEvent, event_bus
+
+    due = date.today()
+    task = await TrebnicAPI(services).add_task("Reminder", due_date=due)
+    monkeypatch.setattr(app, "notification_service", svc)
+    monkeypatch.setattr(svc, "_is_app_locked", lambda: False)
+    queued = []
+    view = SimpleNamespace(page=SimpleNamespace(run_task=queued.append), snack=Mock())
+    event_bus.subscribe(AppEvent.NOTIFICATION_TAPPED, lambda data: app.TrebnicApp._on_notification_tapped(view, data))
+    payload = {"task_id": task.id, "data_generation": getattr(db, "data_generation", 0)}
+    svc._on_notification_tapped(SimpleNamespace(data=json.dumps({"action_id": action_id, "payload": json.dumps(payload)})))
+    dispatch, = queued
+    await dispatch()
+    row = await db.load_task_by_id(task.id)
+    assert bool(row["is_done"]) == (action_id == "task_done")
+    assert row["due_date"] == (due + timedelta(days=1) if action_id == "task_postpone_1d" else due)
 
 
 async def test_exact_reminder_falls_back_if_android_revokes_permission(svc, bridge):
