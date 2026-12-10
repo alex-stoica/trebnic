@@ -83,10 +83,11 @@ def test_navigation_drops_hidden_project_filter(view):
 def test_mobile_task_keeps_direct_play_and_project_assignment(view):
     task = Task("Example",0,900,None,date.today(),id=1)
     tile = TaskTile(task,False,view.state).build()
-    row, tags, summary = tile.content.controls
+    row, metadata = tile.content.controls
+    _, project, summary = metadata.controls
     assert "15 min" in summary.value
     assert any(isinstance(c,ft.IconButton) and c.icon == ft.Icons.PLAY_ARROW for c in row.controls)
-    assert tags.controls[1].on_click is not None
+    assert project.on_click is not None
 
 
 def test_stop_is_an_explicit_button_and_short_time_is_visible():

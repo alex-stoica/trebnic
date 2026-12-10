@@ -44,15 +44,15 @@ class TaskTile:
         outline = ft.BorderSide(1, COLORS["border"])
         accent = ft.BorderSide(3, self.display.project_color) if name and not locked else outline
         return ft.Container(
-            content=ft.Text(label, size=12, color=ft.Colors.ON_SURFACE, max_lines=2,
+            content=ft.Text(label, size=12, color=ft.Colors.ON_SURFACE, max_lines=1,
                             overflow=ft.TextOverflow.ELLIPSIS),
             border=ft.Border(left=accent, top=outline, right=outline, bottom=outline),
-            bgcolor=COLORS["input_bg"], padding=ft.Padding.symmetric(horizontal=7, vertical=3),
-            expand=True, expand_loose=True,
+            bgcolor=COLORS["input_bg"], padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+            max_width=132 if self.state.is_mobile else 240, tooltip=label,
             on_click=lambda _: event_bus.emit(AppEvent.TASK_ASSIGN_PROJECT_REQUESTED, self.task),
         )
 
-    def _tags(self) -> ft.Row:
+    def _metadata_row(self) -> ft.Row:
         show_project = bool(self.display.project_name or self.state.projects)
         due = self.display.due_date_display
         today_in_today_view = (
@@ -62,14 +62,15 @@ class TaskTile:
         tags = []
         if show_project or (due and not today_in_today_view):
             tags.append(ft.Container(
-                width=84, padding=ft.Padding.symmetric(horizontal=4, vertical=2),
-                content=ft.Text(due or t("none_date"), size=11, color=COLORS["done_text"]),
+                min_width=64, padding=ft.Padding.symmetric(horizontal=2, vertical=2),
+                content=ft.Text(due or t("none_date"), size=11, color=COLORS["done_text"], no_wrap=True),
                 on_click=None if self.is_done else lambda _: event_bus.emit(
                     AppEvent.TASK_DATE_PICKER_REQUESTED, self.task),
             ))
         if show_project:
             tags.append(self._project_tag())
-        return ft.Row(tags, spacing=6, visible=bool(tags))
+        tags.append(self._time_summary())
+        return ft.Row(tags, spacing=4, wrap=False, scroll=ft.ScrollMode.HIDDEN)
 
     def _menu(self) -> ft.PopupMenuButton:
         items = []
@@ -151,7 +152,7 @@ class TaskTile:
         estimate = t("details_estimated").format(time=self.display.estimated_display) if self.task.estimated_seconds else t("not_estimated")
         status = (t("score_failed") + " · ") if self.task.is_failed else ""
         return ft.Text(status + t("details_worked").format(time=self.display.spent_display) + " · " + estimate,
-            size=13, color="#B8C0CC")
+            size=11 if self.state.is_mobile else 13, color="#B8C0CC", no_wrap=True)
 
     def build(self) -> ft.Container:
         cb = ft.Checkbox(value=self.is_done, on_change=self._on_check)
@@ -188,14 +189,7 @@ class TaskTile:
                 on_click=lambda _: event_bus.emit(AppEvent.TASK_START_TIMER_REQUESTED, self.task),
             ), self._menu()])
 
-        tags = self._tags()
-        summary = self._time_summary()
-        if mobile:
-            summary.size = 12
-        lines = [ft.Row(header, spacing=2 if mobile else SPACING_MD)]
-        if tags.visible:
-            lines.append(tags)
-        lines.append(summary)
+        lines = [ft.Row(header, spacing=2 if mobile else SPACING_MD), self._metadata_row()]
         return ft.Container(
             padding=ft.Padding.symmetric(horizontal=8, vertical=6) if mobile else PADDING_2XL,
             bgcolor=bg, border_radius=BORDER_RADIUS, data=self.task,
