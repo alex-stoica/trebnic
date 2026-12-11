@@ -389,47 +389,20 @@ class TaskService:
             raise
 
     async def complete_task(self, task: Task, completed_at: Optional[datetime] = None, *, failed: bool = False) -> Optional[Task]:
-        """Complete a task and optionally create next recurrence.
-
-        DB is the single source of truth. UI should call refresh() after this.
-        Returns the next recurring task if one was created, None otherwise.
-
-        completed_at defaults to now; callers may pass an explicit timestamp when
-        logging work done in the past. spent_seconds is never written here — it is
-        the canonical sum of time entries (see database/records.py).
-        """
-        # A task cannot be completed in the future (guards API/AI zero-duration paths).
+        """Complete an occurrence and save its successor atomically."""
         now = datetime.now()
-        completed_at = now if completed_at is None else min(completed_at, now)
+        completed_at = min(completed_at, now) if completed_at else now
+        completed, successor = await db.complete_task_and_continue(task.id, completed_at, failed, self._next_occurrence)
+        if completed:
+            task.completed_at = completed_at
+            task.is_failed = failed
+            task.initial_estimated_seconds = completed["initial_estimated_seconds"]
+            task.postponements = completed["postponements"]
+        return Task.from_dict(successor) if successor else None
 
-        # Load fresh task by ID — single row, not full table scan
-        db_task_dict = await db.load_task_by_id(task.id)
-        if db_task_dict is None:
-            return None
-        if db_task_dict.get("is_done"):
-            return None
-
-        # Mark done with a real completion timestamp (metadata write; the UPDATE
-        # path deliberately leaves spent_seconds untouched).
-        db_task_dict["is_done"] = 1
-        db_task_dict["is_failed"] = int(failed)
-        db_task_dict["completed_at"] = completed_at
-        await db.save_task(db_task_dict)
-        task.completed_at = completed_at  # keep the in-memory task in sync
-        task.is_failed = failed
-        task.initial_estimated_seconds = db_task_dict["initial_estimated_seconds"]
-        task.postponements = db_task_dict["postponements"]
-
-        # Handle recurrence - create next occurrence if applicable
-        completed_task = Task.from_dict(db_task_dict)
-        new_task = await self._create_next_recurrence(completed_task)
-        if new_task:
-            new_task.id = await db.save_task(new_task.to_dict())
-            return new_task
-        return None
-
-    async def _create_next_recurrence(self, task: Task) -> Optional[Task]:
-        """Create the next occurrence of a recurring task (internal helper)."""
+    @staticmethod
+    def _next_occurrence(completed):
+        task = Task.from_dict(completed)
         if not task.recurrent:
             return None
 
@@ -442,13 +415,7 @@ class TaskService:
         if not next_date:
             return None
 
-        # Check DB for duplicate - query tasks with same due date
-        existing_tasks = await db.load_tasks_filtered(is_done=False, due_date_eq=next_date)
-        for existing in existing_tasks:
-            if existing.get("title") == task.title:
-                return None
-
-        return task.create_next_occurrence(next_date)
+        return task.create_next_occurrence(next_date).to_dict()
 
     def _filter_recurring_tasks_for_today(self, tasks: List[Task], today: date) -> List[Task]:
         """Filter recurring tasks to show only those that should appear today.

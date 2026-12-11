@@ -255,7 +255,7 @@ class TrebnicApp:
 
         if action_id in {"task_done", "task_postpone_1d"}:
             async def _apply_task_action() -> None:
-                result = await notification_service.handle_task_notification_action(action_id, task_id)
+                result = await notification_service.handle_task_notification_action(action_id, task_id, payload)
                 if result == "done":
                     self.snack.show(t("notif_task_done"))
                 elif result == "postponed":

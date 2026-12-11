@@ -1,8 +1,11 @@
 import asyncio
 import logging
+from collections import Counter
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from threading import RLock
 from typing import Callable, Optional
 
@@ -41,6 +44,7 @@ class TimerService:
         self.start_time: Optional[datetime] = None
         self._session: Optional[_Session] = None
         self._sessions: list[_Session] = []
+        self._completing = Counter()
         self._jobs = set()
         self._state_lock = RLock()
         self._storage_lock = asyncio.Lock()
@@ -65,7 +69,8 @@ class TimerService:
     def start(self, task: Task, *, recovered: Optional[TimeEntry] = None) -> bool:
         """Reserve a session before scheduling its writes."""
         with self._state_lock:
-            if self.running or self._closed:
+            if (self._closed or self.running
+                    or self._completing[task.id] or task.completed_at is not None):
                 return False
             if self._schedule_async is None or self._time_entry_svc is None:
                 raise RuntimeError("TimerService dependencies not injected")
@@ -77,10 +82,8 @@ class TimerService:
             self._sessions.append(session)
             self.active_task, self.current_entry = task, entry
             self.start_time, self.seconds, self.running = entry.start_time, 0, True
-            async def run():
-                await self._run(session)
             try:
-                session.job = self._schedule(run)
+                session.job = self._schedule(partial(self._run, session))
             except Exception:
                 self._detach(session)
                 self._sessions.remove(session)
@@ -98,14 +101,17 @@ class TimerService:
         end = session.end or datetime.now()
         return max(0, int((end - session.entry.start_time).total_seconds()))
 
-    async def _run(self, session: _Session) -> None:
+    async def _run(self, session: _Session) -> Optional[Exception]:
         session.loop = asyncio.get_running_loop()
+        retry_stop = False
         try:
             async with self._storage_lock:
                 if session.recovered is not None:
                     await self._reap_orphaned_entries(session.recovered.id)
                     await self._bank_entry(session.recovered)
-                session.entry.id = await self._time_entry_svc.save_time_entry(session.entry)
+                    session.recovered = None
+                if session.entry.id is None:
+                    session.entry.id = await self._time_entry_svc.save_time_entry(session.entry)
             while session.end is None:
                 try:
                     await asyncio.wait_for(session.wake.wait(), timeout=1.0)
@@ -129,12 +135,15 @@ class TimerService:
         except (DatabaseError, OSError, RuntimeError, ValueError) as exc:
             logger.exception("Timer persistence failed")
             with self._state_lock:
+                retry_stop = session.end is not None
                 self._detach(session)
                 if not self._closed:
                     event_bus.emit(AppEvent.TIMER_FAILED, str(exc))
+            return exc
         finally:
             with self._state_lock:
-                self._sessions.remove(session)
+                if not retry_stop:
+                    self._sessions.remove(session)
 
     async def _save_heartbeat(self, session: _Session) -> None:
         async with self._storage_lock:
@@ -189,9 +198,8 @@ class TimerService:
             return
         banked = self.banked_recovery_seconds(entry)
         if banked >= MIN_TIMER_SECONDS:
-            entry.end_time = entry.start_time + timedelta(seconds=banked)
-            entry.heartbeat_at = None
-            _, affected = await self._time_entry_svc.save_entry_with_recompute(entry)
+            finished = replace(entry, end_time=entry.start_time + timedelta(seconds=banked), heartbeat_at=None)
+            _, affected = await self._time_entry_svc.save_entry_with_recompute(finished)
         else:
             affected = await self._time_entry_svc.delete_entry_with_recompute(entry.id)
         self._apply_spent(affected)
@@ -242,14 +250,33 @@ class TimerService:
                                for j in jobs))
 
     async def finish_matching(self, predicate) -> None:
-        """Drain matching sessions before deleting their tasks."""
+        """Finish or retry matching sessions."""
         with self._state_lock:
             sessions = [s for s in self._sessions if predicate(s.task)]
             if self._session in sessions:
                 self.stop()
+            for session in sessions:
+                if session.job.done():
+                    session.job = self._schedule(partial(self._run, session))
             jobs = [s.job for s in sessions]
-        await asyncio.gather(*(asyncio.wrap_future(j) if isinstance(j, Future) else j
-                               for j in jobs))
+        futures = [asyncio.wrap_future(job) if isinstance(job, Future) else job for job in jobs]
+        results = await asyncio.gather(*(asyncio.shield(future) for future in futures))
+        for error in results:
+            if error is not None:
+                raise error
+
+    @asynccontextmanager
+    async def finishing_task(self, task_id):
+        with self._state_lock:
+            self._completing[task_id] += 1
+        try:
+            await self.finish_matching(lambda active: active.id == task_id)
+            yield
+        finally:
+            with self._state_lock:
+                self._completing[task_id] -= 1
+                if not self._completing[task_id]:
+                    del self._completing[task_id]
 
     def get_current_entry(self) -> Optional[TimeEntry]:
         """Return the active entry."""

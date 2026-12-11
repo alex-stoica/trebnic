@@ -6,6 +6,7 @@ from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from database.helpers import (
+    DATA_GENERATION_SETTING,
     DatabaseError,
     _encrypt_field,
     _is_encrypted,
@@ -53,7 +54,8 @@ class DataOpsMixin:
                 settings: Dict[str, Any] = {}
                 async with conn.execute("SELECT key, value FROM settings") as cur:
                     for r in await cur.fetchall():
-                        settings[r["key"]] = json.loads(r["value"])
+                        if r["key"] != DATA_GENERATION_SETTING:
+                            settings[r["key"]] = json.loads(r["value"])
 
                 return {
                     "export_date": datetime.now().isoformat(),
@@ -87,15 +89,15 @@ class DataOpsMixin:
             logger.error(f"Error seeding default data: {e}")
             raise DatabaseError(f"Failed to seed default data: {e}") from e
 
+    @staticmethod
+    async def _clear_dataset(conn):
+        for table in ("notification_actions", "time_entries", "tasks", "projects", "daily_notes", "settings"):
+            await conn.execute(f"DELETE FROM {table}")
+
     async def clear_all(self) -> None:
         try:
-            async with self._get_connection() as conn:
-                await conn.executescript(
-                    "DELETE FROM time_entries; "
-                    "DELETE FROM tasks; DELETE FROM projects; DELETE FROM daily_notes; "
-                    "DELETE FROM settings;"
-                )
-                await conn.commit()
+            async with self.generation_lock, self._transaction(replace_data=True) as conn:
+                await self._clear_dataset(conn)
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error clearing database: {e}")
             raise DatabaseError(f"Failed to clear database: {e}") from e
@@ -115,12 +117,8 @@ class DataOpsMixin:
         """
         self._validate_import(tasks, time_entries)
         try:
-            async with self._get_connection() as conn:
-                await conn.executescript(
-                    "DELETE FROM time_entries; "
-                    "DELETE FROM tasks; DELETE FROM projects; DELETE FROM daily_notes; "
-                    "DELETE FROM settings;"
-                )
+            async with self.generation_lock, self._transaction(replace_data=True) as conn:
+                await self._clear_dataset(conn)
                 projects = [dict(p) for p in projects]
                 reconcile_colors(projects)
                 # Projects (string IDs, use save_project logic inline)
@@ -207,7 +205,6 @@ class DataOpsMixin:
                 # preserves entry-less legacy spent (synthesizes a backing entry)
                 # instead of zeroing it, matching the schema-migration behavior.
                 await self._reconcile_spent_seconds(conn)
-                await conn.commit()
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error importing data: {e}")
             raise DatabaseError(f"Failed to import data: {e}") from e

@@ -30,12 +30,16 @@ dependencies = [
     "python-dotenv>=1.2.1",
 
     "plyer>=2.1.0",
-    "flet-android-notifications (==0.11.2)",
+    "flet-android-notifications (==0.12.0)",
     "flet-android-background (==0.0.4)",
     "flet-stt==0.2.0",
     "flet-circular-slider==0.8.1",
     "requests (>=2.32.5,<3.0.0)",
 ]
+
+[tool.poetry.group.android.dependencies]
+flet-android-background = {path = "android/extensions/flet_android_background-0.0.4-py3-none-any.whl"}
+flet-android-notifications = {path = "android/extensions/flet_android_notifications-0.12.0-py3-none-any.whl"}
 
 [project.optional-dependencies]
 dev = [
@@ -62,6 +66,10 @@ build_number = 2
 module = "main"
 path = "trebnic"
 exclude = ["flet_android_notifications"]
+
+[tool.flet.android.dev_packages]
+flet-android-background = "android/extensions/flet_android_background-0.0.4-py3-none-any.whl"
+flet-android-notifications = "android/extensions/flet_android_notifications-0.12.0-py3-none-any.whl"
 
 [tool.flet.android.permission]
 "android.permission.POST_NOTIFICATIONS" = true

@@ -3,6 +3,8 @@ import asyncio
 import json
 import logging
 import threading
+from contextlib import nullcontext
+from uuid import uuid4
 from datetime import date, datetime, timedelta, time
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
@@ -100,6 +102,8 @@ class NotificationService:
         self._get_state: Optional[Callable[[], Any]] = None
         self._lock_state_provider: Optional[Callable[[], bool]] = None
 
+        self._headless_actions = False
+        self._action_server = None
         self._flet_notifications = None
         self._running = False
         self._stop_event: asyncio.Event = asyncio.Event()
@@ -107,7 +111,6 @@ class NotificationService:
         self._reschedule_task: Optional[Any] = None
         self._reschedule_worker_active = False
         self._reschedule_dirty = False
-        self._reschedule_lock: Optional[asyncio.Lock] = None
         self._reschedule_debounce_seconds = RESCHEDULE_DEBOUNCE_SECONDS
         self._last_reschedule_at: Optional[datetime] = None
 
@@ -179,6 +182,10 @@ class NotificationService:
         logger.info("Notification scheduler started")
 
     def stop_scheduler(self) -> None:
+        if self._action_server:
+            self._action_server.close()
+            self._action_server = None
+        self._headless_actions = False
         self._running = False
         self._stop_event.set()
         self._reschedule_dirty = False
@@ -260,15 +267,38 @@ class NotificationService:
             return True
         return False
 
-    def _get_reschedule_lock(self) -> asyncio.Lock:
-        if self._reschedule_lock is None:
-            self._reschedule_lock = asyncio.Lock()
-        return self._reschedule_lock
+    async def _prepare_task_actions(self):
+        if self._backend != NotificationBackend.FLET_EXTENSION or self._flet_notifications is None:
+            return
+        from services import notification_actions
+        from services.auth import SETTING_ENCRYPTION_ENABLED
+        if await db.get_setting(SETTING_ENCRYPTION_ENABLED, False):
+            self._headless_actions = False
+            return
+        if self._action_server is None:
+            try:
+                server = await notification_actions.listen(self)
+                try:
+                    await self._flet_notifications.enable_background_scheduling(notification_actions.ACTIONS)
+                    await self._flet_notifications.set_background_handler(
+                        notification_actions.handle, action_ids=notification_actions.ACTIONS)
+                except BaseException:
+                    server.close()
+                    await server.wait_closed()
+                    raise
+                self._action_server = server
+            except (AttributeError, ImportError, NotificationError, OSError, RuntimeError) as error:
+                logger.warning("Background notification actions unavailable: %s", error)
+                return
+        self._headless_actions = True
 
     async def _run_reschedule_now(self) -> None:
-        async with self._get_reschedule_lock():
+        async with db.generation_lock:
             self._reschedule_dirty = False
-            await self._schedule_all_digests()
+            await self._prepare_task_actions()
+            from services.notification_actions import schedule_lock
+            async with schedule_lock() if self._action_server else nullcontext():
+                await self._schedule_all_digests()
             self._last_reschedule_at = datetime.now()
 
     async def _reschedule_worker(self, initial_delay: float, reason: str) -> None:
@@ -363,7 +393,7 @@ class NotificationService:
 
     def _inactivity_actions(self) -> List[Dict[str, Any]]:
         return [
-            {"id": action, "title": t(label), "shows_user_interface": True, "cancel_notification": True}
+            {"id": action, "title": t(label), "shows_user_interface": action != "task_postpone_1d" or not self._headless_actions, "cancel_notification": True}
             for action, label in (
                 ("task_complete_with_time", "notif_action_done"),
                 ("task_postpone_1d", "notif_action_postpone"),
@@ -378,7 +408,7 @@ class NotificationService:
             "body": t("unlock_to_see_details") if locked else t("inactivity_reminder"),
             "task_id": task.id,
             "actions": None if locked else self._inactivity_actions(),
-            "payload": {"kind": "inactivity", "target_date": target.isoformat()},
+            "payload": {"kind": "inactivity", "target_date": target.isoformat(), **self._action_fields(task)},
             "group_key": "trebnic_inactivity", "visibility": "private", "category": "reminder",
         }
 
@@ -650,10 +680,17 @@ class NotificationService:
         tasks.sort(key=lambda task: (task.due_date or date.max, task.sort_order, task.id or 0))
         return tasks[:limit] if limit is not None else tasks
 
+    def _action_fields(self, task):
+        if not self._headless_actions:
+            return {}
+        return {"due_date": task.due_date.isoformat() if task.due_date else None,
+                "data_generation": db.data_generation, "action_token": uuid4().hex}
+
     def _task_nudge_payload(self, task: Task, target_date: date) -> Dict[str, Any]:
         return {
             "kind": "task_nudge",
             "task_id": task.id,
+            **self._action_fields(task),
             "target_date": target_date.isoformat(),
         }
 
@@ -662,13 +699,13 @@ class NotificationService:
             {
                 "id": "task_done",
                 "title": t("notif_action_done"),
-                "shows_user_interface": True,
+                "shows_user_interface": not self._headless_actions,
                 "cancel_notification": True,
             },
             {
                 "id": "task_postpone_1d",
                 "title": t("notif_action_postpone"),
-                "shows_user_interface": True,
+                "shows_user_interface": not self._headless_actions,
                 "cancel_notification": True,
             },
             {
@@ -1229,8 +1266,16 @@ class NotificationService:
             logger.error(f"Error showing plyer notification: {e}")
             return False
 
-    async def handle_task_notification_action(self, action_id: str, task_id: Optional[int]) -> str:
-        """Apply a task notification action after Android opens/resumes Trebnic."""
+    async def handle_task_notification_action(self, action_id: str, task_id: Optional[int], payload=None) -> str:
+        """Apply a notification action once."""
+        if payload and "action_token" in payload:
+            from services.notification_actions import apply_task_action
+            if self._is_app_locked():
+                return "locked"
+            result = await apply_task_action(action_id, payload, live=True)
+            if result in ("done", "postponed", "applied"):
+                self.request_reschedule("notification_action", urgent=True)
+            return result
         if action_id not in {"task_done", "task_postpone_1d"}:
             return "unsupported"
         if task_id is None:

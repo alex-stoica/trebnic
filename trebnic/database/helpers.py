@@ -8,6 +8,7 @@ from registry import registry, Services
 logger = logging.getLogger(__name__)
 
 LOCKED_PLACEHOLDER = "[Locked]"
+DATA_GENERATION_SETTING = "local_data_generation"
 
 
 class DatabaseError(Exception):

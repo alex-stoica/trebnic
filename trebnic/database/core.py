@@ -11,7 +11,7 @@ from typing import Optional, Any, AsyncIterator
 
 import database as _pkg
 from config import DEFAULT_ESTIMATED_SECONDS, RecurrenceFrequency
-from database.helpers import DatabaseError
+from database.helpers import DATA_GENERATION_SETTING, DatabaseError
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,8 @@ class DatabaseCore:
             with cls._instance_lock:
                 if cls._instance is None:
                     cls._instance = super().__new__(cls)
+                    cls._instance.data_generation = 0
+                    cls._instance.generation_lock = asyncio.Lock()
                     cls._instance._initialized = False
                     cls._instance._init_lock: Optional[asyncio.Lock] = None
                     cls._instance._conn: Optional[aiosqlite.Connection] = None
@@ -65,6 +67,23 @@ class DatabaseCore:
             conn = await self._ensure_connection()
             yield conn
 
+    @asynccontextmanager
+    async def _transaction(self, *, replace_data: bool = False) -> AsyncIterator[aiosqlite.Connection]:
+        async with self._get_connection() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                if replace_data:
+                    generation = self.data_generation + 1
+                    await conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)",
+                                       (DATA_GENERATION_SETTING, json.dumps(generation)))
+                await conn.commit()
+                if replace_data:
+                    self.data_generation = generation
+            except BaseException:
+                await conn.rollback()
+                raise
+
     async def close(self) -> None:
         """Close storage safely."""
         async with await self._get_lock():
@@ -87,6 +106,7 @@ class DatabaseCore:
         async with lock:
             if self._initialized:
                 return
+            self.generation_lock = asyncio.Lock()
             async with self._get_connection() as conn:
                 # Snapshot the existing database before adding reminder columns.
                 # SQLite backup includes committed WAL data; never copy only .db.
@@ -104,7 +124,10 @@ class DatabaseCore:
                         with sqlite3.connect(backup_path) as backup:
                             await conn.backup(backup)
                 await self._migrate_schema(conn)
+                async with conn.execute("SELECT value FROM settings WHERE key=?", (DATA_GENERATION_SETTING,)) as cur:
+                    generation = await cur.fetchone()
                 await conn.commit()
+                self.data_generation = int(generation[0]) if generation else 0
             self._initialized = True
 
     async def _init_schema(self, conn: aiosqlite.Connection) -> None:
@@ -142,6 +165,7 @@ class DatabaseCore:
                     content TEXT DEFAULT '',
                     updated_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS notification_actions (token TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS idx_tasks_done ON tasks(is_done);
                 CREATE INDEX IF NOT EXISTS idx_tasks_done_due_date ON tasks(is_done, due_date);

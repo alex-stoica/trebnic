@@ -21,7 +21,18 @@ class TasksMixin:
     """Task CRUD operations mixin for the Database class."""
 
     async def save_task(self, t: Dict[str, Any]) -> int:
-        # Guard against saving locked placeholder data
+        try:
+            async with self._transaction() as conn:
+                previous = None
+                if t.get("id") is not None:
+                    async with conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)) as cur:
+                        previous = await cur.fetchone()
+                return await self._save_task(conn, t, previous)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
+            logger.error(f"Error saving task: {e}")
+            raise DatabaseError(f"Failed to save task: {e}") from e
+
+    async def _save_task(self, conn, t, previous):
         title = t.get("title", "")
         notes = t.get("notes", "")
         if title == LOCKED_PLACEHOLDER or notes == LOCKED_PLACEHOLDER:
@@ -41,14 +52,10 @@ class TasksMixin:
         if isinstance(completed_at, datetime):
             completed_at = completed_at.isoformat()
 
-        # Encrypt sensitive fields
         title = _encrypt_field(t["title"])
         notes = _encrypt_field(t.get("notes", ""))
 
-        # Metadata values, in column order, EXCLUDING spent_seconds. spent_seconds is
-        # canonical (sum of completed time entries) and is only ever written by the
-        # recompute helpers / migration — never by a metadata save, so a stale
-        # in-memory value cannot clobber the cache. See database/records.py.
+        # Completed time entries determine spent_seconds independently of metadata edits.
         meta = (
             title,
             t["estimated_seconds"],
@@ -69,55 +76,69 @@ class TasksMixin:
             t.get("reminder_time"),
             json.dumps(t.get("reminder_weekdays", [])),
         )
+        baseline = previous["initial_estimated_seconds"] if previous else None
+        count = previous["postponements"] if previous else 0
+        if previous and baseline is not None and baseline > 0 and not previous["is_done"] and not previous["is_draft"]:
+            old_due = previous["due_date"]
+            if old_due and (due_date is None or due_date > old_due):
+                count += 1
+        if baseline is None and not t.get("is_draft"):
+            if t["estimated_seconds"] > 0 or t.get("is_done"):
+                baseline = max(0, t["estimated_seconds"])
+        failed = int(bool(t.get("is_failed")) and bool(t.get("is_done")))
+        if t.get("id") is None:
+            # Initialize tracked time on insert.
+            cursor = await conn.execute(
+                "INSERT INTO tasks "
+                "(title,estimated_seconds,project_id,"
+                "due_date,is_done,recurrent,recurrence_interval,recurrence_frequency,"
+                "recurrence_weekdays,notes,sort_order,recurrence_end_type,"
+                "recurrence_end_date,recurrence_from_completion,is_draft,completed_at,"
+                "reminder_time,reminder_weekdays,spent_seconds)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                meta + (t.get("spent_seconds", 0),)
+            )
+            await conn.execute("UPDATE tasks SET initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
+                               (baseline, count, failed, cursor.lastrowid))
+            t.update(initial_estimated_seconds=baseline, postponements=count, is_failed=failed)
+            return cursor.lastrowid
+        await conn.execute(
+            "UPDATE tasks SET title=?,estimated_seconds=?,"
+            "project_id=?,due_date=?,is_done=?,recurrent=?,recurrence_interval=?,"
+            "recurrence_frequency=?,recurrence_weekdays=?,notes=?,sort_order=?,"
+            "recurrence_end_type=?,recurrence_end_date=?,recurrence_from_completion=?,"
+            "is_draft=?,completed_at=?,reminder_time=?,reminder_weekdays=? WHERE id=?",
+            meta + (t["id"],)
+        )
+        await conn.execute("UPDATE tasks SET initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
+                           (baseline, count, failed, t["id"]))
+        t.update(initial_estimated_seconds=baseline, postponements=count, is_failed=failed)
+        return t["id"]
+
+    async def _finish_occurrence(self, conn, completed, previous, completed_at, failed, next_occurrence):
+        completed.update(is_done=1, completed_at=completed_at, is_failed=int(failed))
+        await self._save_task(conn, completed, previous)
+        candidate = next_occurrence(completed)
+        if candidate is None:
+            return None
+        rows = await conn.execute_fetchall(
+            "SELECT title FROM tasks WHERE is_done=0 AND is_draft=0 AND due_date=?", (candidate["due_date"].isoformat(),))
+        if any(_decrypt_field(row["title"]) == candidate["title"] for row in rows):
+            return None
+        candidate["id"] = await self._save_task(conn, candidate, None)
+        return candidate
+
+    async def complete_task_and_continue(self, task_id, completed_at, failed, next_occurrence):
         try:
-            async with self._get_connection() as conn:
-                previous = None
-                if t.get("id") is not None:
-                    async with conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)) as cur:
-                        previous = await cur.fetchone()
-                baseline = previous["initial_estimated_seconds"] if previous else None
-                count = previous["postponements"] if previous else 0
-                if previous and baseline is not None and baseline > 0 and not previous["is_done"] and not previous["is_draft"]:
-                    old_due = previous["due_date"]
-                    if old_due and (due_date is None or due_date > old_due):
-                        count += 1
-                if baseline is None and not t.get("is_draft"):
-                    if t["estimated_seconds"] > 0 or t.get("is_done"):
-                        baseline = max(0, t["estimated_seconds"])
-                failed = int(bool(t.get("is_failed")) and bool(t.get("is_done")))
-                if t.get("id") is None:
-                    # INSERT sets spent_seconds for the brand-new row (0/known).
-                    cursor = await conn.execute(
-                        "INSERT INTO tasks "
-                        "(title,estimated_seconds,project_id,"
-                        "due_date,is_done,recurrent,recurrence_interval,recurrence_frequency,"
-                        "recurrence_weekdays,notes,sort_order,recurrence_end_type,"
-                        "recurrence_end_date,recurrence_from_completion,is_draft,completed_at,"
-                        "reminder_time,reminder_weekdays,spent_seconds)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        meta + (t.get("spent_seconds", 0),)
-                    )
-                    await conn.execute("UPDATE tasks SET initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
-                                       (baseline, count, failed, cursor.lastrowid))
-                    await conn.commit()
-                    t.update(initial_estimated_seconds=baseline, postponements=count, is_failed=failed)
-                    return cursor.lastrowid
-                await conn.execute(
-                    "UPDATE tasks SET title=?,estimated_seconds=?,"
-                    "project_id=?,due_date=?,is_done=?,recurrent=?,recurrence_interval=?,"
-                    "recurrence_frequency=?,recurrence_weekdays=?,notes=?,sort_order=?,"
-                    "recurrence_end_type=?,recurrence_end_date=?,recurrence_from_completion=?,"
-                    "is_draft=?,completed_at=?,reminder_time=?,reminder_weekdays=? WHERE id=?",
-                    meta + (t["id"],)
-                )
-                await conn.execute("UPDATE tasks SET initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
-                                   (baseline, count, failed, t["id"]))
-                await conn.commit()
-                t.update(initial_estimated_seconds=baseline, postponements=count, is_failed=failed)
-                return t["id"]
-        except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
-            logger.error(f"Error saving task: {e}")
-            raise DatabaseError(f"Failed to save task: {e}") from e
+            async with self._transaction() as conn:
+                rows = await conn.execute_fetchall("SELECT * FROM tasks WHERE id=?", (task_id,))
+                if not rows or rows[0]["is_done"]:
+                    return None, None
+                task = _deserialize_task_row(rows[0])
+                successor = await self._finish_occurrence(conn, task, rows[0], completed_at, failed, next_occurrence)
+                return task, successor
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as error:
+            raise DatabaseError(f"Failed to complete task: {error}") from error
 
     async def delete_task(self, task_id: int) -> None:
         try:
