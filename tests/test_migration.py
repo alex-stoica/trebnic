@@ -93,3 +93,25 @@ async def test_migration_is_idempotent(tmp_path):
         assert len(entries) == 1  # not duplicated by a second reconcile
     finally:
         await _reset_singleton_to_memory()
+
+
+async def test_migration_separates_homonymous_recurring_tasks(tmp_path):
+    await _reset_singleton_to_memory()
+    old = tmp_path / "series.db"
+    _make_old_db(old)
+    with sqlite3.connect(old) as conn:
+        conn.executemany("INSERT INTO tasks(title, recurrent, due_date) VALUES ('Review', 1, ?)",
+                         [("2026-01-05",), ("2026-01-05",)])
+    db_module.DB_PATH = old
+    try:
+        async def read_ids():
+            await db.init_db()
+            return [(await db.load_task_by_id(task_id))["series_id"] for task_id in (2, 3)]
+
+        series = await read_ids()
+        assert all(series) and series[0] != series[1]
+        await db.close()
+        db._initialized = False
+        assert await read_ids() == series
+    finally:
+        await _reset_singleton_to_memory()

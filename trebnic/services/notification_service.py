@@ -680,9 +680,14 @@ class NotificationService:
         tasks.sort(key=lambda task: (task.due_date or date.max, task.sort_order, task.id or 0))
         return tasks[:limit] if limit is not None else tasks
 
+    @staticmethod
+    def _encode_payload(task_id, payload):
+        data = {"task_id": task_id, **(payload or {})}
+        if task_id is not None:
+            data.setdefault("data_generation", db.data_generation)
+        return json.dumps(data)
+
     def _action_fields(self, task):
-        if not self._headless_actions:
-            return {}
         return {"due_date": task.due_date.isoformat() if task.due_date else None,
                 "data_generation": db.data_generation, "action_token": uuid4().hex}
 
@@ -1128,10 +1133,7 @@ class NotificationService:
             return False
         try:
             nid = notification_id if notification_id else (task_id if task_id else abs(hash(title)) % 100000)
-            base_payload = {"task_id": task_id}
-            if payload:
-                base_payload.update(payload)
-            payload_str = json.dumps(base_payload)
+            payload_str = self._encode_payload(task_id, payload)
             effective_style = style
             if effective_style is None and FLET_EXTENSION_AVAILABLE:
                 effective_style = BigTextStyle(big_text=body)
@@ -1190,10 +1192,7 @@ class NotificationService:
         if self._flet_notifications is None:
             return False
         try:
-            base_payload = {"task_id": task_id}
-            if payload:
-                base_payload.update(payload)
-            payload_str = json.dumps(base_payload)
+            payload_str = self._encode_payload(task_id, payload)
             effective_style = style
             if effective_style is None and FLET_EXTENSION_AVAILABLE:
                 effective_style = BigTextStyle(big_text=body)
@@ -1268,56 +1267,24 @@ class NotificationService:
 
     async def handle_task_notification_action(self, action_id: str, task_id: Optional[int], payload=None) -> str:
         """Apply a notification action once."""
-        if payload and "action_token" in payload:
-            from services.notification_actions import apply_task_action
-            if self._is_app_locked():
-                return "locked"
-            result = await apply_task_action(action_id, payload, live=True)
-            if result in ("done", "postponed", "applied"):
-                self.request_reschedule("notification_action", urgent=True)
-            return result
-        if action_id not in {"task_done", "task_postpone_1d"}:
+        from database.helpers import LockedDataWriteError
+        from services.notification_actions import ACTIONS, apply_task_action
+
+        if action_id not in ACTIONS:
             return "unsupported"
         if task_id is None:
             return "missing"
         if self._is_app_locked():
             return "locked"
-
-        try:
-            row = await db.load_task_by_id(int(task_id))
-        except (DatabaseError, TypeError, ValueError):
-            return "missing"
-
-        if row is None:
-            await self._cancel_all_task_nudge_alarms()
-            return "missing"
-        if row.get("is_done"):
-            await self._cancel_all_task_nudge_alarms()
+        if not isinstance(payload, dict) or payload.get("task_id") != task_id:
             return "noop"
-
-        task_service = registry.get(Services.TASK)
-        if task_service is None:
-            return "missing"
-
-        task = Task.from_dict(row)
-
-        if action_id == "task_done":
-            next_task = await task_service.complete_task(task)
-            await task_service.refresh_state_tasks()
-            event_bus.emit(AppEvent.TASK_COMPLETED, task)
-            if next_task:
-                event_bus.emit(AppEvent.TASK_CREATED, next_task)
-            result = "done"
-        else:
-            await task_service.postpone_task(task)
-            await task_service.refresh_state_tasks()
-            event_bus.emit(AppEvent.TASK_UPDATED, task)
-            event_bus.emit(AppEvent.TASK_POSTPONED, task)
-            result = "postponed"
-
-        event_bus.emit(AppEvent.REFRESH_UI)
-        await self._cancel_all_task_nudge_alarms()
-        if self._running:
+        try:
+            result = await apply_task_action(action_id, payload, live=True, foreground=True)
+        except LockedDataWriteError:
+            if not self._is_app_locked():
+                raise
+            return "locked"
+        if result != "locked":
             self.request_reschedule("notification_action", urgent=True)
         return result
 

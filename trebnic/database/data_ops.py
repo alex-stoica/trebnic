@@ -3,6 +3,7 @@ import json
 import sqlite3
 import logging
 from datetime import date, datetime
+from uuid import uuid4
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from database.helpers import (
@@ -30,7 +31,7 @@ class DataOpsMixin:
                     "SELECT id, title, spent_seconds, estimated_seconds, project_id, due_date, is_done, "
                     "recurrent, recurrence_interval, recurrence_frequency, recurrence_weekdays, notes, "
                     "sort_order, recurrence_end_type, recurrence_end_date, recurrence_from_completion, "
-                    "is_draft, completed_at, reminder_time, reminder_weekdays, initial_estimated_seconds, postponements, is_failed, points_time_baseline_seconds, points_excluded "
+                    "is_draft, completed_at, reminder_time, reminder_weekdays, initial_estimated_seconds, postponements, is_failed, points_time_baseline_seconds, points_excluded, series_id "
                     "FROM tasks"
                 ) as cur:
                     for r in await cur.fetchall():
@@ -148,8 +149,8 @@ class DataOpsMixin:
                         "(id,title,spent_seconds,estimated_seconds,project_id,"
                         "due_date,is_done,recurrent,recurrence_interval,recurrence_frequency,"
                         "recurrence_weekdays,notes,sort_order,recurrence_end_type,"
-                        "recurrence_end_date,recurrence_from_completion,is_draft,completed_at,reminder_time,reminder_weekdays) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "recurrence_end_date,recurrence_from_completion,is_draft,completed_at,reminder_time,reminder_weekdays,series_id) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             t["id"], title, t.get("spent_seconds", 0),
                             t.get("estimated_seconds", 0), t.get("project_id"),
@@ -161,6 +162,7 @@ class DataOpsMixin:
                             t.get("recurrence_from_completion", 0),
                             t.get("is_draft", 0), completed_at,
                             t.get("reminder_time"), json.dumps(t.get("reminder_weekdays", [])),
+                            (t.get("series_id") or uuid4().hex) if t.get("recurrent") else None,
                         ),
                     )
 
@@ -233,6 +235,9 @@ class DataOpsMixin:
             if t.get("id") is None:
                 raise DatabaseError("Task without id in import data")
             task_ids.add(t["id"])
+            series_id = t.get("series_id")
+            if series_id is not None and (not isinstance(series_id, str) or not series_id.strip()):
+                raise DatabaseError("Invalid recurrence series ID")
             for field in ("initial_estimated_seconds", "postponements", "points_time_baseline_seconds"):
                 value = t.get(field)
                 if value is not None and (type(value) is not int or value < 0):

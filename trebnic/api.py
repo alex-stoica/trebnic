@@ -367,11 +367,7 @@ class TrebnicAPI:
         from_completion: bool = False,
         until: Optional[date] = None,
     ) -> None:
-        """Configure a recurring schedule on a task.
-
-        Sets recurrence fields, calculates the initial due_date from yesterday
-        (so today is eligible), persists, and emits TASK_UPDATED.
-        """
+        """Set recurrence, filling an empty deadline."""
         task.recurrent = True
         task.recurrence_frequency = frequency
         task.recurrence_interval = interval
@@ -380,10 +376,11 @@ class TrebnicAPI:
         task.recurrence_end_type = "on_date" if until else "never"
         task.recurrence_end_date = until
 
-        base_date = date.today() - timedelta(days=1)
-        next_date = calculate_next_recurrence_from_date(task, base_date)
-        if next_date:
-            task.due_date = next_date
+        if task.due_date is None:
+            base_date = date.today() - timedelta(days=1)
+            next_date = calculate_next_recurrence_from_date(task, base_date)
+            if next_date:
+                task.due_date = next_date
 
         await self._svc.task.persist_task(task)
         event_bus.emit(AppEvent.TASK_UPDATED, task)

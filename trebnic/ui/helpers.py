@@ -3,8 +3,18 @@ import httpx
 from typing import Callable, Optional, Union
 
 from config import COLORS, SNACK_DURATION_MS
+from database import db
 from i18n import t
 from ui.formatters import TimeFormatter
+
+
+def guard_task_action(action, generation):
+    async def guarded():
+        async with db.generation_lock:
+            if generation == db.data_generation:
+                await action()
+
+    return guarded
 
 
 def friendly_http_error(exc: Union[Exception, str]) -> str:

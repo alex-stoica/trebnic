@@ -65,6 +65,7 @@ class Task:
     is_failed: bool = False
     points_time_baseline_seconds: int = 0
     points_excluded: bool = False
+    series_id: Optional[str] = None
 
     def to_dict(self, is_done: bool = False) -> Dict[str, Any]:
         freq_value = (
@@ -80,6 +81,7 @@ class Task:
             "project_id": self.project_id,
             "due_date": self.due_date,
             "is_done": 1 if is_done else 0,
+            "series_id": self.series_id,
             "recurrent": 1 if self.recurrent else 0,
             "recurrence_interval": self.recurrence_interval,
             "recurrence_frequency": freq_value,
@@ -117,6 +119,7 @@ class Task:
             estimated_seconds=d.get("estimated_seconds", DEFAULT_ESTIMATED_SECONDS),
             project_id=d.get("project_id"),
             due_date=d.get("due_date"),
+            series_id=d.get("series_id"),
             recurrent=bool(d.get("recurrent", 0)),
             recurrence_interval=d.get("recurrence_interval", 1),
             recurrence_frequency=frequency,
@@ -149,6 +152,7 @@ class Task:
             estimated_seconds=self.estimated_seconds,
             project_id=self.project_id,
             due_date=next_due_date,
+            series_id=self.series_id,
             recurrent=True,
             recurrence_interval=self.recurrence_interval,
             recurrence_frequency=self.recurrence_frequency,

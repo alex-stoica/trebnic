@@ -8,7 +8,7 @@ from pathlib import Path
 import database
 from config import MIN_TIMER_SECONDS
 from database import db
-from database.helpers import DATA_GENERATION_SETTING, _deserialize_task_row
+from database.helpers import DATA_GENERATION_SETTING, LockedDataWriteError, _deserialize_task_row
 from events import AppEvent, event_bus
 from models.entities import TimeEntry
 from registry import Services, registry
@@ -64,7 +64,12 @@ async def apply_action(event, *, live=False):
     return await apply_task_action(action, payload, live=live)
 
 
-async def apply_task_action(action, payload, *, live):
+def _unlocked_foreground(foreground):
+    crypto = registry.get(Services.CRYPTO) if foreground else None
+    return crypto is not None and crypto.is_unlocked
+
+
+async def apply_task_action(action, payload, *, live, foreground=False):
     if action not in ACTIONS or not isinstance(payload, dict):
         return "noop"
     task_id, generation, token = (payload.get(key) for key in ("task_id", "data_generation", "action_token"))
@@ -79,23 +84,28 @@ async def apply_task_action(action, payload, *, live):
             async with db._get_connection() as conn:
                 if await conn.execute_fetchall("SELECT 1 FROM notification_actions WHERE token=?", (token,)):
                     return "applied"
-                pending = await conn.execute_fetchall(
-                    "SELECT 1 FROM tasks WHERE id=? AND is_done=0 AND is_draft=0 AND due_date IS ?",
-                    (task_id, payload["due_date"]))
-            if not pending or await db.get_setting("encryption_enabled", False):
+                rows = await conn.execute_fetchall("SELECT is_done,is_draft,due_date FROM tasks WHERE id=?", (task_id,))
+            if not rows:
+                return "missing"
+            if rows[0]["is_done"] or rows[0]["is_draft"] or rows[0]["due_date"] != payload["due_date"]:
                 return "noop"
+            if await db.get_setting("encryption_enabled", False) and not _unlocked_foreground(foreground):
+                return "locked"
         timer_scope = timer.finishing_task(task_id) if timer and action == "task_done" else nullcontext()
         async with timer_scope, db._transaction() as conn:
             settings = dict(await conn.execute_fetchall(
                 "SELECT key,value FROM settings WHERE key IN (?,?)", (DATA_GENERATION_SETTING, "encryption_enabled")))
             if generation != int(settings.get(DATA_GENERATION_SETTING, 0)):
                 return "noop"
-            if json.loads(settings.get("encryption_enabled", "false")):
+            protected = json.loads(settings.get("encryption_enabled", "false"))
+            if protected and not _unlocked_foreground(foreground):
                 return "locked"
             if await conn.execute_fetchall("SELECT 1 FROM notification_actions WHERE token=?", (token,)):
                 return "applied"
             rows = await conn.execute_fetchall("SELECT * FROM tasks WHERE id=?", (task_id,))
-            if not rows or rows[0]["is_done"] or rows[0]["is_draft"] or rows[0]["due_date"] != payload["due_date"]:
+            if not rows:
+                return "missing"
+            if rows[0]["is_done"] or rows[0]["is_draft"] or rows[0]["due_date"] != payload["due_date"]:
                 return "noop"
             await conn.execute("INSERT INTO notification_actions(token) VALUES (?)", (token,))
             previous = rows[0]
@@ -109,11 +119,17 @@ async def apply_task_action(action, payload, *, live):
                 task["due_date"] = (task["due_date"] or date.today()) + timedelta(days=1)
                 await db._save_task(conn, task, previous)
                 result = "postponed"
+            if protected and not _unlocked_foreground(foreground):
+                raise LockedDataWriteError("Profile locked during notification action")
         if live:
             from models.entities import Task
 
-            await registry.get(Services.TASK).refresh_state_tasks()
+            service = registry.get(Services.TASK)
             updated = Task.from_dict(task)
+            current = service.state.get_task_by_id(task_id)
+            if current is not None:
+                current.__dict__.update(vars(updated))
+            await service.refresh_state_tasks()
             if result == "done":
                 event_bus.emit(AppEvent.TASK_COMPLETED, updated)
                 if successor:

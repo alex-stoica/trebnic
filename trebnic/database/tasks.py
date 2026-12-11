@@ -2,6 +2,7 @@ import json
 import sqlite3
 import logging
 from datetime import date, datetime, timedelta
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Tuple
 
 from config import RecurrenceFrequency
@@ -56,6 +57,8 @@ class TasksMixin:
         notes = _encrypt_field(t.get("notes", ""))
 
         # Completed time entries determine spent_seconds independently of metadata edits.
+        series_id = previous["series_id"] if previous is not None else t.get("series_id")
+        t["series_id"] = (series_id or uuid4().hex) if t.get("recurrent") else None
         meta = (
             title,
             t["estimated_seconds"],
@@ -75,6 +78,7 @@ class TasksMixin:
             completed_at,
             t.get("reminder_time"),
             json.dumps(t.get("reminder_weekdays", [])),
+            t["series_id"],
         )
         baseline = previous["initial_estimated_seconds"] if previous else None
         count = previous["postponements"] if previous else 0
@@ -94,8 +98,8 @@ class TasksMixin:
                 "due_date,is_done,recurrent,recurrence_interval,recurrence_frequency,"
                 "recurrence_weekdays,notes,sort_order,recurrence_end_type,"
                 "recurrence_end_date,recurrence_from_completion,is_draft,completed_at,"
-                "reminder_time,reminder_weekdays,spent_seconds)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "reminder_time,reminder_weekdays,series_id,spent_seconds)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 meta + (t.get("spent_seconds", 0),)
             )
             await conn.execute("UPDATE tasks SET initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
@@ -107,7 +111,7 @@ class TasksMixin:
             "project_id=?,due_date=?,is_done=?,recurrent=?,recurrence_interval=?,"
             "recurrence_frequency=?,recurrence_weekdays=?,notes=?,sort_order=?,"
             "recurrence_end_type=?,recurrence_end_date=?,recurrence_from_completion=?,"
-            "is_draft=?,completed_at=?,reminder_time=?,reminder_weekdays=? WHERE id=?",
+            "is_draft=?,completed_at=?,reminder_time=?,reminder_weekdays=?,series_id=? WHERE id=?",
             meta + (t["id"],)
         )
         await conn.execute("UPDATE tasks SET initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
@@ -121,9 +125,10 @@ class TasksMixin:
         candidate = next_occurrence(completed)
         if candidate is None:
             return None
-        rows = await conn.execute_fetchall(
-            "SELECT title FROM tasks WHERE is_done=0 AND is_draft=0 AND due_date=?", (candidate["due_date"].isoformat(),))
-        if any(_decrypt_field(row["title"]) == candidate["title"] for row in rows):
+        existing = await conn.execute_fetchall(
+            "SELECT 1 FROM tasks WHERE series_id=? AND due_date=? AND id<>? LIMIT 1",
+            (completed["series_id"], candidate["due_date"].isoformat(), completed["id"]))
+        if existing:
             return None
         candidate["id"] = await self._save_task(conn, candidate, None)
         return candidate
@@ -150,44 +155,25 @@ class TasksMixin:
             logger.error(f"Error deleting task {task_id}: {e}")
             raise DatabaseError(f"Failed to delete task: {e}") from e
 
-    async def delete_recurring_tasks_by_title(self, title: str) -> int:
-        """Delete all recurring tasks with the given title.
+    async def recurring_task_ids(self, series_id: str) -> set[int]:
+        async with self._get_connection() as conn:
+            async with conn.execute("SELECT id FROM tasks WHERE series_id=?", (series_id,)) as cur:
+                return {row["id"] async for row in cur}
 
-        Since titles are encrypted with random nonces, we cannot match in SQL.
-        Instead, we fetch all recurring tasks, decrypt in memory, and filter.
-
-        Returns:
-            Number of tasks deleted
-        """
+    async def delete_recurring_series(self, task_id: int, series_id: str) -> int:
+        """Delete the selected occurrence's series and time entries."""
         try:
-            async with self._get_connection() as conn:
-                async with conn.execute(
-                    "SELECT id, title FROM tasks WHERE recurrent = 1"
-                ) as cursor:
-                    rows = [dict(row) async for row in cursor]
-
-                task_ids = []
-                for row in rows:
-                    decrypted_title = _decrypt_field(row.get("title", ""))
-                    if decrypted_title == title:
-                        task_ids.append(row["id"])
-
-                if not task_ids:
-                    return 0
-
-                placeholders = ",".join("?" * len(task_ids))
-                await conn.execute(
-                    f"DELETE FROM time_entries WHERE task_id IN ({placeholders})",
-                    tuple(task_ids)
-                )
-                await conn.execute(
-                    f"DELETE FROM tasks WHERE id IN ({placeholders})",
-                    tuple(task_ids)
-                )
-                await conn.commit()
-                return len(task_ids)
+            async with self._transaction() as conn:
+                async with conn.execute("SELECT series_id FROM tasks WHERE id=?", (task_id,)) as cur:
+                    selected = await cur.fetchone()
+                count = 0
+                if selected is not None and selected["series_id"] == series_id:
+                    await conn.execute("DELETE FROM time_entries WHERE task_id IN "
+                                       "(SELECT id FROM tasks WHERE series_id=?)", (series_id,))
+                    cur = await conn.execute("DELETE FROM tasks WHERE series_id=?", (series_id,))
+                    count = cur.rowcount
+            return count
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
-            logger.error(f"Error deleting recurring tasks '{title}': {e}")
             raise DatabaseError(f"Failed to delete recurring tasks: {e}") from e
 
     async def get_max_sort_order(self) -> int:

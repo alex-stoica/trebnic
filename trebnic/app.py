@@ -16,6 +16,7 @@ from events import event_bus, AppEvent, Subscription
 from i18n import t
 from services.notification_service import notification_service
 from ui.components import ProjectSidebarItem, TimerWidget
+from ui.helpers import guard_task_action
 from ui.app_initializer import AppInitializer
 
 
@@ -235,6 +236,11 @@ class TrebnicApp:
         action_id = data.get("action_id")
         payload = data.get("payload") or {}
         task_id = data.get("task_id")
+        if not isinstance(payload, dict):
+            return
+        generation = payload.get("data_generation")
+        if task_id is not None and (type(generation) is not int or generation != db.data_generation):
+            return
 
         if action_id in {"task_complete_with_time", "task_cancel"}:
             async def open_task_action():
@@ -250,7 +256,7 @@ class TrebnicApp:
                         if action_id == "task_complete_with_time" else AppEvent.TASK_FAIL_REQUESTED,
                         task,
                     )
-            self.page.run_task(open_task_action)
+            self.page.run_task(guard_task_action(open_task_action, generation))
             return
 
         if action_id in {"task_done", "task_postpone_1d"}:
@@ -285,11 +291,14 @@ class TrebnicApp:
             async def _start_task() -> None:
                 await self.service.refresh_state_tasks()
                 self.nav_manager.navigate_to(PageType.TASKS)
-                task = self.state.get_task_by_id(task_id)
+                if notification_service._is_app_locked():
+                    self.snack.show(t("notif_unlock_first"), COLORS["danger"])
+                    return
+                task = next((item for item in self.state.tasks if item.id == task_id), None)
                 if task is not None:
                     event_bus.emit(AppEvent.TASK_START_TIMER_REQUESTED, task)
 
-            self.page.run_task(_start_task)
+            self.page.run_task(guard_task_action(_start_task, generation))
             return
 
         if action_id == "open_task" or payload.get("kind") == "task_nudge":

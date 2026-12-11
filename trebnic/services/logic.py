@@ -269,6 +269,7 @@ class TaskService:
         is_done = any(t.id == task.id for t in self.state.done_tasks)
         data = task.to_dict(is_done=is_done)
         await db.save_task(data)
+        task.series_id = data["series_id"]
         task.initial_estimated_seconds = data["initial_estimated_seconds"]
         task.postponements = data["postponements"]
         task.is_failed = bool(data["is_failed"])
@@ -325,7 +326,7 @@ class TaskService:
             raise ValueError("details_invalid_until")
         await self.persist_task(candidate)
         # Metadata only: a timer may update spent_seconds while the write awaits.
-        for field in ("title", "estimated_seconds", "due_date", "project_id", "notes", "recurrent",
+        for field in ("title", "estimated_seconds", "due_date", "project_id", "notes", "recurrent", "series_id",
                       "recurrence_frequency", "recurrence_interval", "recurrence_weekdays",
                       "recurrence_from_completion", "recurrence_end_type", "recurrence_end_date",
                       "reminder_time", "reminder_weekdays", "initial_estimated_seconds", "postponements"):
@@ -478,22 +479,27 @@ class TaskService:
             await db.delete_task(task.id)
 
     async def delete_all_recurring_tasks(self, task: Task) -> int:
-        """Delete all recurring tasks with the same title.
-
-        Returns number of tasks deleted.
-        """
-        if not task.recurrent:
+        """Delete linked occurrences and return their count."""
+        row = await db.load_task_by_id(task.id)
+        if row is None:
+            return 0
+        series_id = row["series_id"]
+        if task.series_id and task.series_id != series_id:
+            return 0
+        if series_id is None:
             await self.delete_task(task)
             return 1
         timer = registry.get(Services.TIMER)
         if timer is not None:
-            await timer.finish_matching(lambda active: active.recurrent and active.title == task.title)
-        return await db.delete_recurring_tasks_by_title(task.title)
+            member_ids = await db.recurring_task_ids(series_id)
+            await timer.finish_matching(lambda active: active.id in member_ids)
+        return await db.delete_recurring_series(task.id, series_id)
 
     async def duplicate_task(self, task: Task) -> Task:
         """Duplicate a task. UI should call refresh() after this."""
         new_task = Task.from_dict(task.to_dict())
         new_task.id = None
+        new_task.series_id = None
         new_task.title = f"{task.title} (copy)"
         # A duplicate starts fresh: never carry over the source's completion stamp,
         # or a pending copy would look already-completed in stats.
@@ -504,7 +510,9 @@ class TaskService:
         new_task.is_failed = False
         new_task.points_time_baseline_seconds = 0
         new_task.points_excluded = False
-        new_task.id = await db.save_task(new_task.to_dict())
+        data = new_task.to_dict()
+        new_task.id = await db.save_task(data)
+        new_task.series_id = data["series_id"]
         return new_task
 
     async def postpone_task(self, task: Task) -> date:

@@ -36,7 +36,9 @@ def test_task_nudge_payload_shape(svc: NotificationService) -> None:
     target = date(2026, 5, 2)
     task = _make_task(due=target, task_id=7)
     payload = svc._task_nudge_payload(task, target)
-    assert payload == {"kind": "task_nudge", "task_id": 7, "target_date": "2026-05-02"}
+    assert len(payload.pop("action_token")) == 32
+    assert payload == {"kind": "task_nudge", "task_id": 7, "target_date": target.isoformat(),
+                       "due_date": target.isoformat(), "data_generation": db.data_generation}
 
 
 def test_task_nudge_actions_shape(svc: NotificationService) -> None:
@@ -234,8 +236,10 @@ async def test_scheduled_nudge_preserves_instant_and_actions(svc, bridge, day):
     assert args["scheduled_epoch_ms"] == int(trigger.timestamp() * 1000)
     assert args["time_zone"] == "Europe/Bucharest"
     assert args["match_date_time_components"] is None
-    assert json.loads(args["payload"]) == {
-        "kind": "task_nudge", "task_id": 7, "target_date": day,
+    payload = json.loads(args["payload"])
+    assert len(payload.pop("action_token")) == 32
+    assert payload == {
+        "kind": "task_nudge", "task_id": 7, "target_date": day, "due_date": day, "data_generation": db.data_generation,
     }
     assert [a["id"] for a in args["actions"]] == ["task_done", "task_postpone_1d", "task_start"]
 
@@ -299,7 +303,7 @@ async def test_foreground_notification_action_updates_task(services, svc, monkey
     queued = []
     view = SimpleNamespace(page=SimpleNamespace(run_task=queued.append), snack=Mock())
     event_bus.subscribe(AppEvent.NOTIFICATION_TAPPED, lambda data: app.TrebnicApp._on_notification_tapped(view, data))
-    payload = {"task_id": task.id, "data_generation": getattr(db, "data_generation", 0)}
+    payload = svc._task_nudge_payload(task, due)
     svc._on_notification_tapped(SimpleNamespace(data=json.dumps({"action_id": action_id, "payload": json.dumps(payload)})))
     dispatch, = queued
     await dispatch()
@@ -354,3 +358,38 @@ async def test_digest_and_task_alarms_never_replace_each_other(svc, bridge, monk
     assert len(calls) == 49 + inactivity_count
     assert all(c.kwargs["method_name"] == "schedule_notification" for c in calls)
     assert len({c.kwargs["arguments"]["id"] for c in calls}) == 49 + inactivity_count
+
+
+async def test_start_notification_tracks_the_original_dataset(services, monkeypatch):
+    from api import TrebnicAPI
+    from app import TrebnicApp
+    from events import AppEvent, event_bus
+    from services.notification_service import notification_service
+
+    task = await TrebnicAPI(services).add_task("Original", due_date=date.today())
+    payload = {"task_id": task.id, "data_generation": db.data_generation}
+    scheduled, started = [], []
+    view = SimpleNamespace(page=SimpleNamespace(run_task=scheduled.append), snack=Mock(),
+                           service=services.task, nav_manager=Mock(), state=services.state)
+    event_bus.subscribe(AppEvent.TASK_START_TIMER_REQUESTED, lambda task: started.append(task.title))
+    locked = False
+    monkeypatch.setattr(notification_service, "_is_app_locked", lambda: locked)
+
+    def start(data):
+        TrebnicApp._on_notification_tapped(view, {"action_id": "task_start", "task_id": task.id, "payload": data})
+
+    start(payload)
+    await db.import_all([], [{"id": task.id, "title": "Replacement", "due_date": date.today().isoformat()}], [], [], {})
+    await scheduled.pop()()
+    for stale in (payload, {}, {"data_generation": True}):
+        start(stale)
+    assert not scheduled and not started
+    fresh = {**payload, "data_generation": db.data_generation}
+    locked = True
+    start(fresh)
+    await scheduled.pop()()
+    assert not started
+    locked = False
+    start(fresh)
+    await scheduled.pop()()
+    assert started == ["Replacement"]

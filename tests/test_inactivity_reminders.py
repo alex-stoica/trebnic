@@ -166,7 +166,7 @@ async def test_action_opens_dialog_without_completing(services, monkeypatch, act
     view = SimpleNamespace(page=Mock(), nav_manager=Mock(), service=services.task,
                            state=services.state, snack=Mock())
     app.TrebnicApp._on_notification_tapped(view, {
-        "action_id": action, "task_id": task.id})
+        "action_id": action, "task_id": task.id, "payload": app.notification_service._action_fields(task)})
     await view.page.run_task.call_args.args[0]()
     emitted.assert_called_once_with(event,
                                    services.state.get_task_by_id(task.id))

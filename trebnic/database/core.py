@@ -196,6 +196,12 @@ class DatabaseCore:
                 await conn.execute("ALTER TABLE tasks ADD COLUMN initial_estimated_seconds INTEGER")
                 await conn.execute("ALTER TABLE tasks ADD COLUMN postponements INTEGER NOT NULL DEFAULT 0")
                 await conn.execute("ALTER TABLE tasks ADD COLUMN is_failed INTEGER NOT NULL DEFAULT 0")
+            if "series_id" not in cols:
+                await conn.execute("ALTER TABLE tasks ADD COLUMN series_id TEXT")
+            await conn.execute("UPDATE tasks SET series_id=lower(hex(randomblob(16))) "
+                               "WHERE recurrent=1 AND series_id IS NULL")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_series_due "
+                               "ON tasks(series_id, due_date) WHERE series_id IS NOT NULL")
             if "reminder_time" not in cols:
                 await conn.execute("ALTER TABLE tasks ADD COLUMN reminder_time TEXT")
             if "reminder_weekdays" not in cols:
