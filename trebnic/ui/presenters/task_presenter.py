@@ -3,7 +3,7 @@ from typing import Optional
 from datetime import date
 
 from config import COLORS
-from i18n import t
+from i18n import format_date, t
 from models.entities import Task, Project
 from services.crypto import LOCKED_PLACEHOLDER
 from ui.formatters import TimeFormatter
@@ -47,7 +47,7 @@ class TaskPresenter:
         if due_date is None:
             return None
         delta = (due_date - date.today()).days
-        date_str = due_date.strftime("%b %d")
+        date_str = format_date(due_date, "%b %d")
         if delta < 0:
             return f"🔴 {date_str}"
         elif delta == 0:

@@ -65,7 +65,27 @@ class Task:
     is_failed: bool = False
     points_time_baseline_seconds: int = 0
     points_excluded: bool = False
+    reading_since: Optional[str] = None
     series_id: Optional[str] = None
+    recurrence_month_day: Optional[int] = None
+    created_at: Optional[datetime] = None
+
+    def __post_init__(self):
+        if (self.recurrent and self.recurrence_frequency == RecurrenceFrequency.MONTHS
+                and not self.recurrence_from_completion and isinstance(self.due_date, date)
+                and self.recurrence_month_day is None):
+            self.recurrence_month_day = self.due_date.day
+        self.saved_metadata = self.editable_metadata()
+
+    def editable_metadata(self):
+        values = self.to_dict()
+        for key in ("id", "is_done", "spent_seconds", "initial_estimated_seconds", "postponements",
+                    "is_failed", "points_time_baseline_seconds", "points_excluded", "series_id", "created_at"):
+            values.pop(key, None)
+        values["completed_at"] = self.completed_at
+        values["reminder_weekdays"] = list(self.reminder_weekdays)
+        values["recurrence_weekdays"] = list(self.recurrence_weekdays)
+        return values
 
     def to_dict(self, is_done: bool = False) -> Dict[str, Any]:
         freq_value = (
@@ -81,7 +101,6 @@ class Task:
             "project_id": self.project_id,
             "due_date": self.due_date,
             "is_done": 1 if is_done else 0,
-            "series_id": self.series_id,
             "recurrent": 1 if self.recurrent else 0,
             "recurrence_interval": self.recurrence_interval,
             "recurrence_frequency": freq_value,
@@ -93,6 +112,7 @@ class Task:
             "recurrence_from_completion": 1 if self.recurrence_from_completion else 0,
             "is_draft": 1 if self.is_draft else 0,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
             "reminder_time": self.reminder_time,
             "reminder_weekdays": self.reminder_weekdays,
             "initial_estimated_seconds": self.initial_estimated_seconds,
@@ -100,6 +120,9 @@ class Task:
             "is_failed": int(self.is_failed),
             "points_time_baseline_seconds": self.points_time_baseline_seconds,
             "points_excluded": int(self.points_excluded),
+            "reading_since": self.reading_since,
+            "series_id": self.series_id,
+            "recurrence_month_day": self.recurrence_month_day,
         }
 
     @classmethod
@@ -112,6 +135,9 @@ class Task:
         completed_at = d.get("completed_at")
         if isinstance(completed_at, str):
             completed_at = datetime.fromisoformat(completed_at)
+        created_at = d.get("created_at")
+        if isinstance(created_at, str):
+            created_at = datetime.fromisoformat(created_at)
         return cls(
             id=d.get("id"),
             title=d["title"],
@@ -119,7 +145,6 @@ class Task:
             estimated_seconds=d.get("estimated_seconds", DEFAULT_ESTIMATED_SECONDS),
             project_id=d.get("project_id"),
             due_date=d.get("due_date"),
-            series_id=d.get("series_id"),
             recurrent=bool(d.get("recurrent", 0)),
             recurrence_interval=d.get("recurrence_interval", 1),
             recurrence_frequency=frequency,
@@ -131,6 +156,7 @@ class Task:
             recurrence_from_completion=bool(d.get("recurrence_from_completion", 0)),
             is_draft=bool(d.get("is_draft", 0)),
             completed_at=completed_at,
+            created_at=created_at,
             reminder_time=d.get("reminder_time"),
             reminder_weekdays=d.get("reminder_weekdays", []),
             initial_estimated_seconds=d.get("initial_estimated_seconds"),
@@ -138,6 +164,9 @@ class Task:
             is_failed=bool(d.get("is_failed", False)),
             points_time_baseline_seconds=d.get("points_time_baseline_seconds", 0),
             points_excluded=bool(d.get("points_excluded", False)),
+            reading_since=d.get("reading_since"),
+            series_id=d.get("series_id"),
+            recurrence_month_day=d.get("recurrence_month_day"),
         )
 
     def create_next_occurrence(self, next_due_date: date) -> "Task":
@@ -152,7 +181,6 @@ class Task:
             estimated_seconds=self.estimated_seconds,
             project_id=self.project_id,
             due_date=next_due_date,
-            series_id=self.series_id,
             recurrent=True,
             recurrence_interval=self.recurrence_interval,
             recurrence_frequency=self.recurrence_frequency,
@@ -164,6 +192,9 @@ class Task:
             recurrence_from_completion=self.recurrence_from_completion,
             reminder_time=self.reminder_time,
             reminder_weekdays=list(self.reminder_weekdays),
+            reading_since=self.reading_since,
+            series_id=self.series_id,
+            recurrence_month_day=self.recurrence_month_day,
         )
 
 
@@ -251,6 +282,7 @@ class AppState:
     default_estimated_minutes: int = 15
     email_weekly_stats: bool = False
     language: str = "en"
+    color_scheme: str = "classic"
     current_page: PageType = PageType.TASKS
     viewing_task_id: Optional[int] = None
     editing_note_date: Optional[date] = None
@@ -266,10 +298,12 @@ class AppState:
     overdue_nudge_enabled: bool = True
     overdue_nudge_time: time = field(default_factory=lambda: time(14, 0))
     task_nudges_enabled: bool = True
+    reading_suggestions_enabled: bool = True
     task_nudge_time: time = field(default_factory=lambda: time(9, 0))
     account_created: Optional[date] = None
-    quiet_hours_start: Optional[time] = None
-    quiet_hours_end: Optional[time] = None
+    quiet_hours_enabled: bool = True
+    quiet_hours_start: time = time(22)
+    quiet_hours_end: time = time(7)
 
     def get_project_by_id(self, project_id: Optional[str]) -> Optional[Project]: 
         if project_id is None:
@@ -279,11 +313,11 @@ class AppState:
                 return p
         return None
 
-    def get_task_by_id(self, task_id: Optional[int]) -> Optional[Task]:
-        """Get a task by its ID from either tasks or done_tasks."""
+    def get_task_by_id(self, task_id: Optional[int], *, pending_only: bool = False) -> Optional[Task]:
+        """Look up a task by ID."""
         if task_id is None:
             return None
-        for t in self.tasks + self.done_tasks:
+        for t in self.tasks if pending_only else self.tasks + self.done_tasks:
             if t.id == task_id:
                 return t
         return None

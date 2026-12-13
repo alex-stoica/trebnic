@@ -15,25 +15,20 @@ except ImportError:
     STT_AVAILABLE = False
     SttError = None
 
-from config import COLORS, PageType, FONT_SIZE_LG, FONT_SIZE_2XL, SPACING_LG
+from config import COLORS, NavItem, PageType, FONT_SIZE_BASE, FONT_SIZE_LG, FONT_SIZE_XL, FONT_SIZE_2XL, SPACING_LG
 from database import DatabaseError
-from i18n import t
+from i18n import format_date, t
 from models.entities import AppState
 from services.claude_service import load_api_key, refine_note
 from services.daily_notes_service import DailyNoteService
 from ui.dialogs.base import open_dialog
-from ui.helpers import SnackService, danger_btn, friendly_http_error
+from ui.helpers import DictationDraft, SnackService, danger_btn, friendly_http_error
 
 logger = logging.getLogger(__name__)
 
 
 class NoteEditorView:
-    """Full-screen note editor page.
-
-    Follows the same pattern as TimeEntriesView: reads context from AppState
-    (editing_note_date), builds header + content, navigates back on completion.
-    Auto-saves on back if content changed.
-    """
+    """Edit and autosave a daily note."""
 
     def __init__(
         self,
@@ -48,14 +43,18 @@ class NoteEditorView:
         self._svc = daily_notes_service
         self.snack = snack
         self.navigate = navigate
+        self.note_date: Optional[date] = None
+        self._write_lock = asyncio.Lock()
         self._note_field: Optional[ft.TextField] = None
         self._refine_field: Optional[ft.TextField] = None
         self._refine_btn: Optional[ft.IconButton] = None
         self._original_content: str = ""
+        self._save_failed = False
 
         # Speech-to-text for refine field
         self._stt_initialized: bool = False
         self._stt_listening: bool = False
+        self._dictation_draft: Optional[DictationDraft] = None
         self._mic_btn: Optional[ft.IconButton] = None
 
         if STT_AVAILABLE:
@@ -69,14 +68,19 @@ class NoteEditorView:
             self._stt: Optional[FletStt] = None
 
     def build(self) -> ft.Column:
+        self._dictation_draft = None
         note_date = self.state.editing_note_date or date.today()
+        self.note_date = self.state.editing_note_date = note_date
+        self._data_generation = self._svc.data_generation
+        self._original_content = ""
+        self._save_failed = False
         is_today = note_date == date.today()
 
-        title = t("todays_note") if is_today else note_date.strftime("%A, %b %d, %Y")
+        title = t("todays_note") if is_today else format_date(note_date, "%A, %b %d, %Y")
 
         back_btn = ft.IconButton(
             ft.Icons.ARROW_BACK,
-            on_click=lambda e: self._go_back(),
+            on_click=lambda e: self._return_to_list(),
             icon_color=COLORS["accent"],
         )
 
@@ -84,7 +88,7 @@ class NoteEditorView:
             back_btn,
             ft.Text(
                 title,
-                size=FONT_SIZE_2XL if not self.state.is_mobile else FONT_SIZE_LG,
+                size=FONT_SIZE_2XL if not self.state.is_mobile else FONT_SIZE_XL,
                 weight="bold",
                 expand=True,
                 overflow=ft.TextOverflow.ELLIPSIS,
@@ -108,12 +112,16 @@ class NoteEditorView:
 
         self._note_field = ft.TextField(
             multiline=True,
+            read_only=True,
+            on_change=self._on_note_change,
             min_lines=14,
             expand=True,
             border_color=COLORS["border"],
             bgcolor=COLORS["input_bg"],
             border_radius=8,
             hint_text=t("daily_note_hint"),
+            text_size=FONT_SIZE_LG,
+            hint_style=ft.TextStyle(size=FONT_SIZE_LG),
             autofocus=True,
         )
 
@@ -123,7 +131,8 @@ class NoteEditorView:
             bgcolor=COLORS["input_bg"],
             border_radius=8,
             expand=True,
-            text_size=13,
+            text_size=FONT_SIZE_BASE,
+            hint_style=ft.TextStyle(size=FONT_SIZE_BASE),
             multiline=True,
             min_lines=1,
             max_lines=4,
@@ -155,7 +164,7 @@ class NoteEditorView:
             if not key and self._refine_field:
                 self._refine_field.hint_text = t("api_key_required")
                 self._refine_field.border_color = COLORS["danger"]
-                self._refine_field.hint_style = ft.TextStyle(color=COLORS["danger"])
+                self._refine_field.hint_style = ft.TextStyle(size=FONT_SIZE_BASE, color=COLORS["danger"])
                 self._refine_btn.disabled = True
                 self._mic_btn.disabled = True
                 self.page.update()
@@ -173,44 +182,69 @@ class NoteEditorView:
         )
 
     def refresh(self) -> None:
-        self.page.run_task(self._refresh_async)
+        self.page.run_task(self._refresh_async, self.note_date, self._note_field)
 
-    async def _refresh_async(self) -> None:
-        note_date = self.state.editing_note_date or date.today()
+    async def _refresh_async(self, note_date: date, field: ft.TextField) -> None:
         try:
             note = await self._svc.get_note(note_date)
         except DatabaseError:
-            note = None
+            if field is self._note_field:
+                self.snack.show(t("notes_load_failed"), COLORS["danger"])
+            return
 
-        content = note.content.strip() if note and note.content else ""
-        self._original_content = content
-        if self._note_field:
-            self._note_field.value = content
+        if field is not self._note_field or not field.read_only or self._data_generation != self._svc.data_generation:
+            return
+        self._original_content = note.content if note and note.content else ""
+        field.value = self._original_content
+        field.read_only = False
         self.page.update()
 
-    async def save_if_changed(self) -> None:
-        """Save note if content differs from the original. Called on back and on navigate-away."""
-        if self._note_field is None:
-            return
-        current = (self._note_field.value or "").strip()
-        if current == self._original_content:
-            return
-        note_date = self.state.editing_note_date or date.today()
-        try:
-            await self._svc.save_note(note_date, current)
-        except DatabaseError as err:
-            self.snack.show(t("failed_to_save_note").format(error=err))
-            return
-        self._original_content = current
-        self.snack.show(t("daily_note_saved"))
+    async def _on_note_change(self, event: ft.ControlEvent) -> None:
+        await self._save_draft(event.control)
+
+    def discard_draft(self) -> None:
+        self._dictation_draft = None
+        self._refine_field = self._mic_btn = None
+        self._note_field = None
+        self.note_date = None
+
+    async def flush_draft(self) -> bool:
+        return await self._save_draft(self._note_field)
+
+    async def finish_editing(self) -> bool:
+        return await self._save_draft(self._note_field, leaving=True)
+
+    async def _save_draft(self, field: Optional[ft.TextField], *, leaving: bool = False) -> bool:
+        async with self._write_lock:
+            if field is None or field is not self._note_field:
+                return True
+            while not field.read_only and (current := field.value or "") != self._original_content:
+                try:
+                    await self._svc.save_note(self.note_date, current, expected_generation=self._data_generation)
+                except DatabaseError as err:
+                    if field is not self._note_field:
+                        return True
+                    if self._data_generation != self._svc.data_generation:
+                        self.discard_draft()
+                        return True
+                    if not self._save_failed:
+                        self._save_failed = True
+                        self.snack.show(t("failed_to_save_note").format(error=err))
+                    return False
+                if field is not self._note_field:
+                    return True
+                self._original_content = current
+                self._save_failed = False
+            if leaving:
+                self.discard_draft()
+            return True
 
     # ── Speech-to-text ────────────────────────────────────────────────
 
     def _on_stt_result(self, e: ft.ControlEvent) -> None:
         data = json.loads(e.data)
-        if self._refine_field:
-            self._refine_field.value = data.get("text", "")
-            self._refine_field.update()
+        if self._dictation_draft:
+            self._dictation_draft.apply(data.get("text", ""))
         if data.get("final", False):
             self._set_mic_state(False)
 
@@ -224,11 +258,14 @@ class NoteEditorView:
 
     def _on_stt_status(self, e: ft.ControlEvent) -> None:
         data = json.loads(e.data)
-        listening = data.get("status", "") == "listening"
-        self._set_mic_state(listening)
+        status = data.get("status")
+        if status in ("listening", "done"):
+            self._set_mic_state(status == "listening")
 
     def _set_mic_state(self, listening: bool) -> None:
         self._stt_listening = listening
+        if not listening:
+            self._dictation_draft = None
         if self._mic_btn:
             self._mic_btn.icon = ft.Icons.STOP_CIRCLE if listening else ft.Icons.MIC
             self._mic_btn.icon_color = COLORS["danger"] if listening else COLORS["accent"]
@@ -243,6 +280,9 @@ class NoteEditorView:
                 await self._stt.stop()
                 return
 
+            if self._refine_field is None:
+                return
+            self._dictation_draft = DictationDraft(self._refine_field)
             self._set_mic_state(True)
 
             if not self._stt_initialized:
@@ -258,6 +298,9 @@ class NoteEditorView:
                     return
                 self._stt_initialized = True
 
+            if self._dictation_draft is None:
+                self._set_mic_state(False)
+                return
             await self._stt.listen(partial_results=True, listen_mode="dictation", on_device=False)
         except SttError as exc:
             logger.error("STT SttError (note editor): %s", exc)
@@ -272,7 +315,10 @@ class NoteEditorView:
         await self._refine_async()
 
     async def _refine_async(self) -> None:
-        content = (self._note_field.value or "").strip()
+        field = self._note_field
+        if field is None or field.read_only or self._refine_btn.disabled:
+            return
+        content = (field.value or "").strip()
         instruction = (self._refine_field.value or "").strip()
         if not instruction:
             self.snack.show(t("refine_hint"))
@@ -280,44 +326,51 @@ class NoteEditorView:
         if not content:
             self.snack.show(t("note_empty_for_refine"), COLORS["danger"])
             return
+        self._dictation_draft = None
         self._refine_btn.disabled = True
         self._refine_field.hint_text = t("refining_note")
         self.page.update()
         try:
             refined = await refine_note(content, instruction)
-            self._note_field.value = refined
-            self._refine_field.value = ""
+            if field is self._note_field and (field.value or "").strip() == content:
+                field.value = refined
+                if (self._refine_field.value or "").strip() == instruction:
+                    self._refine_field.value = ""
+                await self._save_draft(field)
         except ValueError as err:
             self.snack.show(str(err))
         except (httpx.HTTPStatusError, httpx.TimeoutException) as err:
             self.snack.show(friendly_http_error(err), COLORS["danger"])
         finally:
-            self._refine_btn.disabled = False
-            self._refine_field.hint_text = t("refine_hint")
-            self.page.update()
+            if field is self._note_field:
+                self._refine_btn.disabled = False
+                self._refine_field.hint_text = t("refine_hint")
+                self.page.update()
 
-    def _go_back(self) -> None:
-        async def _back_async() -> None:
-            await self.save_if_changed()
-            self.state.editing_note_date = None
-            self.navigate(PageType.NOTES)
-
-        self.page.run_task(_back_async)
+    def _return_to_list(self) -> None:
+        self.navigate(PageType.TASKS if self.state.selected_nav == NavItem.CALENDAR else PageType.NOTES)
 
     def _confirm_delete(self, note_date: date) -> None:
-        date_label = note_date.strftime("%A, %b %d, %Y")
+        field = self._note_field
+        date_label = format_date(note_date, "%A, %b %d, %Y")
 
         def do_delete(e: ft.ControlEvent) -> None:
             async def _delete_async() -> None:
-                try:
-                    await self._svc.delete_note(note_date)
-                except DatabaseError as err:
-                    self.snack.show(t("failed_to_delete_note").format(error=err))
-                    return
+                async with self._write_lock:
+                    if self._note_field is not field or self.note_date != note_date:
+                        return
+                    try:
+                        await self._svc.delete_note(note_date, expected_generation=self._data_generation)
+                    except DatabaseError as err:
+                        if field is not self._note_field or self._data_generation != self._svc.data_generation:
+                            return
+                        self.snack.show(t("failed_to_delete_note").format(error=err))
+                        return
+                    self.discard_draft()
                 close()
                 self.snack.show(t("daily_note_deleted"))
                 self.state.editing_note_date = None
-                self.navigate(PageType.NOTES)
+                self._return_to_list()
 
             self.page.run_task(_delete_async)
 

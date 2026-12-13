@@ -8,8 +8,10 @@ from project_colors import available_color
 
 from database.helpers import (
     DatabaseError,
+    claim_notification,
     LockedDataWriteError,
     LOCKED_PLACEHOLDER,
+    require_write_key,
     _encrypt_field,
     _decrypt_field,
 )
@@ -33,44 +35,34 @@ class RecordsMixin:
             )
 
         try:
-            async with self._get_connection() as conn:
-                name = _encrypt_field(p["name"])
+            async with self._transaction() as conn:
+                await require_write_key(conn)
+                name = _encrypt_field(p["name"], f"projects.name:{p['id']}")
                 rows = await conn.execute_fetchall("SELECT color FROM projects WHERE id<>?", (p["id"],))
                 color = available_color((row[0] for row in rows), p.get("color"))
-                try:
-                    await conn.execute(
-                        "INSERT INTO projects (id,name,icon,color) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                        "name=excluded.name, icon=excluded.icon, color=excluded.color",
-                        (p["id"], name, p["icon"], color)
-                    )
-                    await conn.commit()
-                except BaseException:
-                    await conn.rollback()
-                    raise
+                await conn.execute(
+                    "INSERT INTO projects (id,name,icon,color) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                    "name=excluded.name, icon=excluded.icon, color=excluded.color",
+                    (p["id"], name, p["icon"], color)
+                )
             return color
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error saving project: {e}")
             raise DatabaseError(f"Failed to save project: {e}") from e
 
-    async def delete_project(self, project_id: str) -> int:
+    async def delete_project(self, project_id: str, *, keep_tasks: bool = False) -> int:
         try:
-            async with self._get_connection() as conn:
-                async with conn.execute(
-                    "SELECT COUNT(*) FROM tasks WHERE project_id=?",
-                    (project_id,)
-                ) as cursor:
-                    row = await cursor.fetchone()
-                    count = row[0]
-
-                await conn.execute(
-                    "DELETE FROM time_entries WHERE task_id IN "
-                    "(SELECT id FROM tasks WHERE project_id=?)",
-                    (project_id,)
-                )
-                await conn.execute("DELETE FROM tasks WHERE project_id=?", (project_id,))
+            async with self._transaction() as conn:
+                if keep_tasks:
+                    changed = await conn.execute("UPDATE tasks SET project_id=NULL WHERE project_id=?", (project_id,))
+                else:
+                    await conn.execute(
+                        "DELETE FROM time_entries WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)",
+                        (project_id,),
+                    )
+                    changed = await conn.execute("DELETE FROM tasks WHERE project_id=?", (project_id,))
                 await conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
-                await conn.commit()
-                return count
+                return changed.rowcount
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error deleting project {project_id}: {e}")
             raise DatabaseError(f"Failed to delete project: {e}") from e
@@ -83,7 +75,7 @@ class RecordsMixin:
                     async for r in cursor:
                         project = dict(r)
                         # Decrypt project name
-                        project["name"] = _decrypt_field(project.get("name", ""))
+                        project["name"] = _decrypt_field(project.get("name", ""), f"projects.name:{project['id']}")
                         result.append(project)
                     return result
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
@@ -93,6 +85,19 @@ class RecordsMixin:
     # ========================================================================
     # Time Entries
     # ========================================================================
+
+    async def start_notification_timer(self, task_id: int, start: datetime, token: str) -> int | None:
+        try:
+            async with self._transaction() as conn:
+                await require_write_key(conn)
+                if not await claim_notification(conn, token):
+                    return None
+                cursor = await conn.execute(
+                    "INSERT INTO time_entries (task_id, start_time) SELECT id, ? FROM tasks "
+                    "WHERE id=? AND is_done=0 AND is_draft=0", (start.isoformat(), task_id))
+                return cursor.lastrowid if cursor.rowcount else None
+        except sqlite3.Error as error:
+            raise DatabaseError("Could not start notification timer") from error
 
     async def save_time_entry(self, entry: Dict[str, Any]) -> int:
         """Save a time entry to the database."""
@@ -166,7 +171,7 @@ class RecordsMixin:
         old and new task are recomputed. Returns (entry_id, {task_id: new_spent}).
         """
         try:
-            async with self._get_connection() as conn:
+            async with self._transaction() as conn:
                 affected: set = {entry["task_id"]}
                 entry_id = entry.get("id")
                 if entry_id is None:
@@ -191,8 +196,7 @@ class RecordsMixin:
                          entry.get("heartbeat_at"), entry_id),
                     )
                 spents = {tid: await self._recompute_spent_in_conn(conn, tid) for tid in affected}
-                await conn.commit()
-                return entry_id, spents
+            return entry_id, spents
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error saving time entry with recompute: {e}")
             raise DatabaseError(f"Failed to save time entry: {e}") from e
@@ -359,35 +363,38 @@ class RecordsMixin:
                     if row is None:
                         return None
                     result = dict(row)
-                    result["content"] = _decrypt_field(result.get("content", ""))
+                    result["content"] = _decrypt_field(result.get("content", ""), f"daily_notes.content:{result['date']}")
                     return result
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error loading daily note for {note_date}: {e}")
             raise DatabaseError(f"Failed to load daily note: {e}") from e
 
-    async def save_daily_note(self, note_date: date, content: str) -> None:
-        """Save or update a daily note."""
+    async def save_daily_note(self, note_date: date, content: str, *, expected_generation: Optional[int] = None) -> None:
+        """Store a daily note."""
         if content == LOCKED_PLACEHOLDER:
             raise LockedDataWriteError(
                 "Cannot save daily note with locked placeholder data."
             )
-        encrypted_content = _encrypt_field(content)
         now = datetime.now().isoformat()
         try:
-            async with self._get_connection() as conn:
+            async with self._transaction() as conn:
+                await require_write_key(conn)
+                if expected_generation is not None and expected_generation != self.data_generation:
+                    raise DatabaseError("Daily notes were replaced")
                 await conn.execute(
                     "INSERT OR REPLACE INTO daily_notes (date, content, updated_at) VALUES (?, ?, ?)",
-                    (note_date.isoformat(), encrypted_content, now)
+                    (note_date.isoformat(), _encrypt_field(content, f"daily_notes.content:{note_date.isoformat()}"), now)
                 )
-                await conn.commit()
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error saving daily note for {note_date}: {e}")
             raise DatabaseError(f"Failed to save daily note: {e}") from e
 
-    async def delete_daily_note(self, note_date: date) -> None:
+    async def delete_daily_note(self, note_date: date, *, expected_generation: Optional[int] = None) -> None:
         """Delete a daily note for a specific date."""
         try:
             async with self._get_connection() as conn:
+                if expected_generation is not None and expected_generation != self.data_generation:
+                    raise DatabaseError("Daily notes were replaced")
                 await conn.execute("DELETE FROM daily_notes WHERE date = ?", (note_date.isoformat(),))
                 await conn.commit()
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
@@ -405,7 +412,7 @@ class RecordsMixin:
                     result = []
                     async for row in cursor:
                         note = dict(row)
-                        note["content"] = _decrypt_field(note.get("content", ""))
+                        note["content"] = _decrypt_field(note.get("content", ""), f"daily_notes.content:{note['date']}")
                         if not note["content"].strip():
                             continue
                         result.append(note)
@@ -414,17 +421,20 @@ class RecordsMixin:
             logger.error(f"Error loading daily notes for range {start}-{end}: {e}")
             raise DatabaseError(f"Failed to load daily notes: {e}") from e
 
-    async def get_all_daily_notes(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Get all daily notes ordered by date descending."""
+    async def get_all_daily_notes(self, limit: int = 50, *, before: Optional[date] = None) -> List[Dict[str, Any]]:
+        """Read nonempty notes, newest first."""
+        query = "SELECT * FROM daily_notes"
+        params = ()
+        if before is not None:
+            query += " WHERE date < ?"
+            params = (before.isoformat(),)
         try:
             async with self._get_connection() as conn:
-                async with conn.execute(
-                    "SELECT * FROM daily_notes ORDER BY date DESC",
-                ) as cursor:
+                async with conn.execute(query + " ORDER BY date DESC", params) as cursor:
                     result = []
                     async for row in cursor:
                         note = dict(row)
-                        note["content"] = _decrypt_field(note.get("content", ""))
+                        note["content"] = _decrypt_field(note.get("content", ""), f"daily_notes.content:{note['date']}")
                         if not note["content"].strip():
                             continue
                         result.append(note)

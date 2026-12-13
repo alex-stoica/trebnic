@@ -1,4 +1,5 @@
 import flet as ft
+from dataclasses import replace
 from datetime import datetime, date, time, timedelta
 from typing import List, Tuple, Optional, Callable
 
@@ -25,24 +26,16 @@ from config import (
     DIALOG_WIDTH_MD,
     DURATION_KNOB_MIN_MINUTES,
 )
-from i18n import t
+from i18n import format_count, format_date, t
+from database import DatabaseError
 from models.entities import AppState, TimeEntry, Task
 from services.logic import TaskService
 from services.time_entry_service import TimeEntryService
-from ui.components.project_controls import project_edge, project_label
 from ui.formatters import TimeFormatter
-from ui.helpers import SnackService, accent_btn, danger_btn
+from ui.components.project_controls import project_icon, project_label
+from ui.helpers import SnackService, accent_btn, danger_btn, picker_date
 from ui.dialogs.base import open_dialog
 from events import event_bus, AppEvent
-
-
-class TimelineColors:
-    """Color constants for the timeline view."""
-    WORK = COLORS["accent"]
-    GAP = COLORS["gap_text"]
-    RUNNING = COLORS["green"]
-    CONNECTOR = COLORS["border"]
-    EDIT_HOVER = "#3d3d3d" 
 
 
 class TimeEntriesView:
@@ -78,7 +71,7 @@ class TimeEntriesView:
 
     def _format_date(self, dt: datetime) -> str:
         """Format datetime to display date string."""
-        return dt.strftime("%b %d, %Y")
+        return format_date(dt, "%b %d, %Y")
 
     def _format_date_header(self, dt: datetime) -> str:
         """Format date for section header."""
@@ -89,7 +82,7 @@ class TimeEntriesView:
         yesterday = today - timedelta(days=1)
         if entry_date == yesterday:
             return t("yesterday_label")
-        return dt.strftime("%A, %b %d")
+        return format_date(dt, "%A, %b %d")
 
     def _get_task_for_entry(self, entry: TimeEntry) -> Optional[Task]:
         """Get the task associated with a time entry."""
@@ -145,7 +138,7 @@ class TimeEntriesView:
     def _build_timeline_line(
         self, 
         height: int = 40, 
-        color: str = TimelineColors.CONNECTOR,
+        color: str = COLORS["border"],
         dashed: bool = False,
     ) -> ft.Container:
         """Build a timeline connector line."""
@@ -217,7 +210,7 @@ class TimeEntriesView:
         def _handle(e: ft.ControlEvent) -> None:
             value = e.control.value
             if value is not None:
-                on_pick(value.date() if hasattr(value, "date") else value)
+                on_pick(picker_date(value))
             if picker in self.page.overlay:
                 self.page.overlay.remove(picker)
 
@@ -279,6 +272,15 @@ class TimeEntriesView:
         duration_text = ft.Text("", weight="bold", size=FONT_SIZE_LG)
         error_text = ft.Text("", color=COLORS["danger"], size=FONT_SIZE_SM, visible=False)
         save_btn = accent_btn(t("save"), lambda e: None)
+        accepting_input = True
+
+        async def cancel(e):
+            nonlocal accepting_input
+            if accepting_input:
+                accepting_input = False
+                close(e)
+
+        cancel_btn = ft.TextButton(t("cancel"), on_click=cancel)
 
         def _refresh() -> None:
             delta = int((cur["end"] - cur["start"]).total_seconds())
@@ -289,26 +291,26 @@ class TimeEntriesView:
             error_text.value = (
                 t("no_future_time") if future else (t("end_after_start") if delta <= 0 else "")
             )
-            save_btn.disabled = not valid
+            save_btn.disabled = not accepting_input or not valid
             self.page.update()
 
         def _field_row(label_key: str, key: str) -> ft.Control:
             date_btn = ft.TextButton(
-                cur[key].strftime("%b %d, %Y"), icon=ft.Icons.CALENDAR_TODAY
+                self._format_date(cur[key]), icon=ft.Icons.CALENDAR_TODAY
             )
             time_btn = ft.TextButton(cur[key].strftime("%H:%M"), icon=ft.Icons.SCHEDULE)
 
             def pick_date(e: ft.ControlEvent) -> None:
                 def applied(d: date) -> None:
                     cur[key] = cur[key].replace(year=d.year, month=d.month, day=d.day)
-                    date_btn.text = cur[key].strftime("%b %d, %Y")
+                    date_btn.content = self._format_date(cur[key])
                     _refresh()
                 self._open_log_date_picker(cur[key], applied)
 
             def pick_time(e: ft.ControlEvent) -> None:
                 def applied(tm: time) -> None:
                     cur[key] = cur[key].replace(hour=tm.hour, minute=tm.minute, second=0)
-                    time_btn.text = cur[key].strftime("%H:%M")
+                    time_btn.content = cur[key].strftime("%H:%M")
                     _refresh()
                 self._open_log_time_picker(cur[key], applied)
 
@@ -316,23 +318,35 @@ class TimeEntriesView:
             time_btn.on_click = pick_time
             return ft.Column(
                 [
-                    ft.Text(t(label_key), size=FONT_SIZE_SM, color=COLORS["done_text"]),
+                    ft.Text(t(label_key), size=FONT_SIZE_LG, weight="bold"),
                     ft.Row([date_btn, time_btn], spacing=SPACING_SM),
                 ],
                 spacing=SPACING_XS,
             )
 
-        async def save_async() -> None:
-            if cur["end"] <= cur["start"] or cur["end"] > datetime.now():
+        async def save_async(e) -> None:
+            nonlocal accepting_input
+            if not accepting_input or cur["end"] <= cur["start"] or cur["end"] > datetime.now():
                 return
-            if is_edit:
-                entry.start_time = cur["start"]
-                entry.end_time = cur["end"]
-                _, affected = await self.time_entry_service.save_entry_with_recompute(entry)
-            else:
-                _, affected = await self.time_entry_service.add_manual_entry(
-                    task_id, cur["start"], cur["end"]
-                )
+            accepting_input = False
+            save_btn.disabled = cancel_btn.disabled = content.disabled = True
+            self.page.update()
+            try:
+                if is_edit:
+                    edited = replace(entry, start_time=cur["start"], end_time=cur["end"])
+                    _, affected = await self.time_entry_service.save_entry_with_recompute(edited)
+                    entry.start_time, entry.end_time = edited.start_time, edited.end_time
+                else:
+                    _, affected = await self.time_entry_service.add_manual_entry(
+                        task_id, cur["start"], cur["end"]
+                    )
+            except (DatabaseError, ValueError):
+                accepting_input = True
+                save_btn.disabled = cancel_btn.disabled = content.disabled = False
+                error_text.value = t("details_save_failed")
+                error_text.visible = True
+                self.page.update()
+                return
             self.task_service.apply_spent(affected)
             close(None)
             self.snack.show(t("time_entry_updated") if is_edit else t("time_entry_added"))
@@ -343,7 +357,7 @@ class TimeEntriesView:
             if task_id == self.state.viewing_task_id:
                 await self._refresh_async()
 
-        save_btn.on_click = lambda e: self.page.run_task(save_async)
+        save_btn.on_click = save_async
 
         content = ft.Container(
             width=DIALOG_WIDTH_MD,
@@ -355,7 +369,7 @@ class TimeEntriesView:
                     ft.Row(
                         [
                             ft.Icon(ft.Icons.TIMER, size=18, color=COLORS["accent"]),
-                            ft.Text(t("duration"), size=FONT_SIZE_SM, color=COLORS["done_text"]),
+                            ft.Text(t("duration"), size=FONT_SIZE_LG, weight="bold"),
                             duration_text,
                         ],
                         spacing=SPACING_SM,
@@ -371,7 +385,7 @@ class TimeEntriesView:
             self.page,
             t("edit_time_entry") if is_edit else t("add_time_entry"),
             content,
-            lambda c: [ft.TextButton(t("cancel"), on_click=c), save_btn],
+            lambda c: [cancel_btn, save_btn],
         )
         _refresh()
 
@@ -388,7 +402,6 @@ class TimeEntriesView:
         project = self.state.get_project_by_id(task.project_id) if task else None
 
         project_color = project.color if project else COLORS["unassigned"]
-        project_icon = project.icon if project else "📋"
         project_name = project_label(project) if project else t("no_project")
 
         start_str = self._format_time(entry.start_time)
@@ -410,7 +423,7 @@ class TimeEntriesView:
                         ),
                         ft.Text(
                             self._format_date_header(entry.start_time),
-                            size=FONT_SIZE_MD,
+                            size=FONT_SIZE_LG,
                             color=COLORS["done_text"],
                             weight="bold",
                         ),
@@ -420,13 +433,13 @@ class TimeEntriesView:
                 padding=ft.Padding.only(left=30, bottom=SPACING_MD, top=SPACING_LG),
             )
  
-        dot_color = TimelineColors.RUNNING if is_running else project_color
+        dot_color = COLORS["green"] if is_running else project_color
         timeline_col = ft.Column(
             [
-                self._build_timeline_line(20, color=TimelineColors.CONNECTOR) 
+                self._build_timeline_line(20)
                     if not is_first else ft.Container(height=20),
                 self._build_timeline_dot(dot_color, is_running),
-                self._build_timeline_line(20, color=TimelineColors.CONNECTOR) 
+                self._build_timeline_line(20)
                     if not is_last else ft.Container(height=20),
             ],
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
@@ -463,7 +476,7 @@ class TimeEntriesView:
                 ft.Container(
                     content=ft.Row(
                         [
-                            ft.Text(project_icon, size=FONT_SIZE_SM),
+                            project_icon(project, FONT_SIZE_SM) if project else ft.Text("📋", size=FONT_SIZE_SM),
                             ft.Text(
                                 project_name,
                                 size=FONT_SIZE_SM,
@@ -474,7 +487,6 @@ class TimeEntriesView:
                         tight=True,
                     ),
                     bgcolor=COLORS["input_bg"],
-                    border=project_edge(project_color) if project else None,
                     padding=ft.Padding.symmetric(horizontal=PADDING_MD, vertical=2),
                     border_radius=10,
                 ),
@@ -578,20 +590,20 @@ class TimeEntriesView:
         # Timeline with dashed line for gap
         timeline_col = ft.Column(
             [
-                self._build_timeline_line(15, color=TimelineColors.GAP, dashed=True),
+                self._build_timeline_line(15, color=COLORS["gap_text"], dashed=True),
                 ft.Container(
                     content=ft.Icon(
                         ft.Icons.PAUSE,
                         size=10,
-                        color=TimelineColors.GAP,
+                        color=COLORS["gap_text"],
                     ),
                     width=12,
                     height=12,
                     border_radius=6,
-                    border=ft.Border.all(1, TimelineColors.GAP),
+                    border=ft.Border.all(1, COLORS["gap_text"]),
                     alignment=ft.Alignment(0, 0),
                 ),
-                self._build_timeline_line(15, color=TimelineColors.GAP, dashed=True),
+                self._build_timeline_line(15, color=COLORS["gap_text"], dashed=True),
             ],
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             spacing=0,
@@ -601,8 +613,8 @@ class TimeEntriesView:
         time_col = ft.Container( 
             content=ft.Column(
                 [
-                    ft.Text(start_str, size=FONT_SIZE_SM, color=TimelineColors.GAP),
-                    ft.Text(end_str, size=FONT_SIZE_SM, color=TimelineColors.GAP),
+                    ft.Text(start_str, size=FONT_SIZE_SM, color=COLORS["gap_text"]),
+                    ft.Text(end_str, size=FONT_SIZE_SM, color=COLORS["gap_text"]),
                 ],
                 spacing=0,
                 horizontal_alignment=ft.CrossAxisAlignment.END,
@@ -617,12 +629,12 @@ class TimeEntriesView:
                 ft.Icon(
                     ft.Icons.COFFEE,
                     size=16,
-                    color=TimelineColors.GAP,
+                    color=COLORS["gap_text"],
                 ),
                 ft.Text(
                     f"{t('break_label')} · {gap_str}",
                     size=FONT_SIZE_MD,
-                    color=TimelineColors.GAP,
+                    color=COLORS["gap_text"],
                     italic=True,
                 ),
             ],
@@ -643,7 +655,7 @@ class TimeEntriesView:
             bgcolor=COLORS["gap_bg"],
             padding=ft.Padding.symmetric(horizontal=PADDING_LG, vertical=PADDING_SM),
             border_radius=BORDER_RADIUS,
-            border=ft.Border.all(1, f"{TimelineColors.GAP}40"),
+            border=ft.Border.all(1, COLORS["gap_border"]),
             opacity=0.8,
         )
 
@@ -664,11 +676,11 @@ class TimeEntriesView:
                 ft.Row(
                     [
                         ft.Icon(icon, size=16, color=color), 
-                        ft.Text(label, size=FONT_SIZE_SM, color=COLORS["done_text"]),
+                        ft.Text(label, size=FONT_SIZE_LG, weight="bold", expand=True),
                     ],
                     spacing=SPACING_SM,
                 ),
-                ft.Text(value, size=FONT_SIZE_XL, weight="bold", color=color), 
+                ft.Text(value, size=FONT_SIZE_LG, color=color),
             ]
             if sublabel:
                 content_col.append(ft.Text(sublabel, size=FONT_SIZE_SM, color=COLORS["done_text"]))
@@ -686,9 +698,6 @@ class TimeEntriesView:
                 border=ft.Border.all(1, COLORS["border"]), 
             )
 
-        entry_label = t("entry_singular") if entry_count == 1 else t("entries_plural")
-        breaks_label = t("break_singular") if len(gaps) == 1 else t("breaks_plural")
-
         return ft.Container(
             content=ft.Row(
                 [
@@ -697,14 +706,14 @@ class TimeEntriesView:
                         t("work_time"),
                         TimeFormatter.seconds_to_short(total_work),
                         COLORS["accent"],
-                        f"{entry_count} {entry_label}",
+                        format_count(entry_count, "entry_singular", "entries_plural"),
                     ),
                     stat_item(
                         ft.Icons.COFFEE,
                         t("break_time"),
                         TimeFormatter.seconds_to_short(total_gaps),
-                        TimelineColors.GAP,
-                        f"{len(gaps)} {breaks_label}",
+                        COLORS["gap_text"],
+                        format_count(len(gaps), "break_singular", "breaks_plural"),
                     ),
                     stat_item(
                         ft.Icons.SPEED,
@@ -874,14 +883,14 @@ class TimeEntriesView:
 
         self._header_text = ft.Text(
             f"{t('time_entries_title')}: {task.title if task else t('unknown_task')}",
-            size=FONT_SIZE_2XL if not self.state.is_mobile else FONT_SIZE_LG,
+            size=FONT_SIZE_2XL if not self.state.is_mobile else FONT_SIZE_XL,
             weight="bold",
             overflow=ft.TextOverflow.ELLIPSIS,
             expand=True,
         )
 
         self._total_text = ft.Text(
-            f"{t('total_label')}: 0m",
+            f"{t('total_label')}: {TimeFormatter.seconds_to_short(0)}",
             size=FONT_SIZE_LG,
             color=COLORS["done_text"],
             weight="bold",
@@ -916,20 +925,11 @@ class TimeEntriesView:
             )
 
         project = self.state.get_project_by_id(task.project_id) if task else None
-        project_icon = project.icon if project else "📋"
         project_name = project_label(project) if project else t("no_project")
-        project_color = project.color if project else COLORS["unassigned"]
-
         subheader = ft.Container(
             content=ft.Row(
                 [
-                    ft.Container(
-                        width=8,
-                        height=8,
-                        border_radius=4,
-                        bgcolor=project_color,
-                    ),
-                    ft.Text(project_icon, size=FONT_SIZE_LG),
+                    project_icon(project, FONT_SIZE_LG) if project else ft.Text("📋", size=FONT_SIZE_LG),
                     ft.Text(project_name, size=FONT_SIZE_MD, color=COLORS["done_text"]),
                     ft.Container(expand=True),
                     ft.Text(

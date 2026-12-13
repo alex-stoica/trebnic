@@ -9,15 +9,16 @@ _pending_cleanup = None
 
 from config import (
     COLORS, MOBILE_BREAKPOINT, MOBILE_VERTICAL_TRIM, HEADER_CONTENT_GAP, NavItem, PageType, FONT_SIZE_LG,
-    SPACING_XS, PADDING_SM, PADDING_2XL, PADDING_3XL,
+    SPACING_XS, PADDING_2XL, PADDING_3XL,
 )
 from database import db
 from events import event_bus, AppEvent, Subscription
 from i18n import t
 from services.notification_service import notification_service
 from ui.components import ProjectSidebarItem, TimerWidget
+from ui.components.project_controls import project_label
 from ui.helpers import guard_task_action
-from ui.app_initializer import AppInitializer
+from ui.app_initializer import AppInitializer, apply_page_locale, apply_page_palette
 
 
 class TrebnicApp:
@@ -48,12 +49,16 @@ class TrebnicApp:
         # Recover any running timer from before app restart
         self.timer_ctrl.recover_timer(self.state)
 
-        # Register cleanup on page close
         self.page.on_close = self._on_page_close
+        self.page.on_disconnect = self._on_disconnect
+        if not page.web and page.platform and page.platform.is_desktop():
+            page.window.prevent_close = True
+            page.window.on_event = self._on_window_event
 
         # Sync timer on app resume (Android screen-off suspends event loop, losing ticks)
         self.page.on_app_lifecycle_state_change = self._on_app_lifecycle_state_change
 
+        self.page.run_task(self.chatgpt_bridge.resume)
 
     def __getattr__(self, name: str) -> Any:
         """Delegate attribute lookups to _components to avoid duplicating all fields."""
@@ -87,6 +92,9 @@ class TrebnicApp:
             self.event_bus.subscribe(AppEvent.LANGUAGE_CHANGED, self._on_language_changed)
         )
         self._subscriptions.append(
+            self.event_bus.subscribe(AppEvent.COLOR_SCHEME_CHANGED, self._on_color_scheme_changed)
+        )
+        self._subscriptions.append(
             self.event_bus.subscribe(AppEvent.NOTIFICATION_TAPPED, self._on_notification_tapped)
         )
         self._subscriptions.append(
@@ -100,19 +108,31 @@ class TrebnicApp:
             subscription.unsubscribe()
         self._subscriptions.clear()
 
-    def _on_page_close(self, e: ft.ControlEvent) -> None:
-        """Handle page close - cleanup resources."""
-        self._cleanup()
+    async def _on_page_close(self, e: ft.ControlEvent) -> None:
+        """Finish cleanup after disconnection."""
+        global _pending_cleanup
+        _pending_cleanup = asyncio.run_coroutine_threadsafe(self._cleanup(), asyncio.get_running_loop())
+        await asyncio.wrap_future(_pending_cleanup)
 
-    def _on_app_lifecycle_state_change(self, e: ft.AppLifecycleStateChangeEvent) -> None:
-        """Handle app lifecycle changes - sync timer on resume from background and
-        refresh stale Android notification alarms after longer background gaps."""
+    async def _on_window_event(self, e: ft.WindowEvent) -> None:
+        if e.type == ft.WindowEventType.CLOSE and await self.note_editor_view.flush_draft():
+            await self.page.window.destroy()
+
+    async def _on_disconnect(self, e: ft.ControlEvent) -> None:
+        await self.note_editor_view.flush_draft()
+
+    async def _on_app_lifecycle_state_change(self, e: ft.AppLifecycleStateChangeEvent) -> None:
+        """Flush notes on suspension and refresh timers on resume."""
         if e.state in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
             if self.timer_svc.running:
                 event_bus.emit(AppEvent.TIMER_SYNC)
             notification_service.request_reschedule_if_stale("app_resume")
+            await self.chatgpt_bridge.resume()
+        elif e.state in (ft.AppLifecycleState.INACTIVE, ft.AppLifecycleState.HIDE,
+                         ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.DETACH):
+            await self.note_editor_view.flush_draft()
 
-    def _cleanup(self) -> None:
+    async def _cleanup(self) -> None:
         """Clean up all resources."""
         self._unsubscribe_all()
 
@@ -128,32 +148,25 @@ class TrebnicApp:
         if self.stats_page:
             self.stats_page.cleanup()
 
-        # Finish writes before releasing shared services.
-        async def cleanup_all() -> None:
-            await self.chatgpt_bridge.close()
-            await self.timer_svc.wait_closed()
-            try:
-                await notification_service.cleanup()
-            except Exception as e:  # Intentionally broad: cleanup must complete even if one step fails
-                logger.warning(f"Error cleaning up notification service: {e}")
-            try:
-                await db.close()
-            except Exception as e:  # Intentionally broad: cleanup must complete even if one step fails
-                logger.warning(f"Error closing database on cleanup: {e}")
-
+        await self.note_editor_view.finish_editing()
+        await self.chatgpt_bridge.close()
+        await self.timer_svc.wait_closed()
         try:
-            global _pending_cleanup
-            _pending_cleanup = self.page.run_task(cleanup_all)
-        except RuntimeError as e:
-            # Page may be closing or event loop unavailable - expected during shutdown
-            logger.debug(f"Could not schedule cleanup (page closing): {e}")
+            await notification_service.cleanup()
+        except Exception as e:
+            logger.warning(f"Error cleaning up notification service: {e}")
+        try:
+            await db.close()
+        except Exception as e:
+            logger.warning(f"Error closing database on cleanup: {e}")
 
     async def _init_auth(self) -> None:
         """Initialize authentication and show unlock dialog if needed."""
         if self.auth_ctrl is None:
             return
 
-        await self.auth_ctrl.initialize()
+        if not self.auth_ctrl.is_initialized:
+            await self.auth_ctrl.initialize()
         notification_service.set_lock_state_provider(
             lambda: self.auth_ctrl.is_encryption_enabled and not self.auth_ctrl.is_unlocked
         )
@@ -163,6 +176,7 @@ class TrebnicApp:
             # Reload data with decryption enabled - use async version
             # This emits REFRESH_UI which triggers UI rebuild with fresh Task objects
             await self.service.reload_state_async()
+            await notification_service.replay_pending_actions()
             await notification_service.reschedule_digests()
             # Also rebuild sidebar in case project names were encrypted
             self.rebuild_sidebar()
@@ -200,6 +214,9 @@ class TrebnicApp:
 
     def _on_data_reset(self, data: Any) -> None:
         """Handle data reset events."""
+        self.note_editor_view.discard_draft()
+        apply_page_palette(self.page, self.state.color_scheme)
+        self._translate_controls()
         self.rebuild_sidebar()
         self.nav_manager.navigate_to(PageType.TASKS)
         self.tasks_view.refresh()
@@ -209,14 +226,17 @@ class TrebnicApp:
         if self.state.selected_nav == NavItem.CALENDAR or self.state.current_page == PageType.STATS:
             self.page.run_task(self.update_content)
 
-    def _on_language_changed(self, data: Any) -> None:
-        """Handle language changes - update all translatable UI text."""
-        # Update navigation items
+    def _translate_controls(self) -> None:
+        apply_page_locale(self.page)
         self.nav_inbox.title.value = t("inbox")
         self.nav_tasks.title.value = t("tasks_nav")
         self.nav_calendar.title.value = t("calendar")
         self.nav_notes.title.value = t("notes")
         self.nav_projects.title.value = t("projects")
+        self.nav_projects.trailing.tooltip = t("create_new_project")
+        self._sync_projects_sidebar_labels()
+        self.log_time_btn.tooltip = t("log_time")
+        self.timer_widget.stop_button.tooltip = t("stop_timer")
 
         # Update task view translatable text
         self.tasks_view.update_translations()
@@ -224,12 +244,17 @@ class TrebnicApp:
         # Update settings menu items
         self.settings_menu.items = self._get_settings_items()
 
-        # Render sync text changes immediately, then refresh content async
+    def _on_language_changed(self, data: Any) -> None:
+        self._translate_controls()
         self.page.update()
         self.page.run_task(self.update_content)
 
-    def _on_notification_tapped(self, data: Any) -> None:
-        """Handle notification tap - route based on action_id or default behavior."""
+    def _on_color_scheme_changed(self, scheme: str) -> None:
+        apply_page_palette(self.page, scheme)
+        self.page.update()
+
+    async def _on_notification_tapped(self, data: Any) -> None:
+        """Route notification taps."""
         if data is None or not isinstance(data, dict):
             return
 
@@ -242,37 +267,73 @@ class TrebnicApp:
         if task_id is not None and (type(generation) is not int or generation != db.data_generation):
             return
 
+        token = payload.get("action_token") or data.get("event_id")
+        if token is not None and (not isinstance(token, str) or not 1 <= len(token) <= 256):
+            return
+
+        async def start_timer(task):
+            if token:
+                await self.timer_ctrl.start_from_notification(task, token)
+            else:
+                event_bus.emit(AppEvent.TASK_START_TIMER_REQUESTED, task)
+
+        if payload.get("kind") == "reading":
+            async def open_reading():
+                if action_id in {"reading_later", "reading_stop"}:
+                    await notification_service.change_reading_suggestions(self.state, action_id, token)
+                    return
+                self.nav_manager.navigate_to(PageType.TASKS)
+                if notification_service._is_app_locked():
+                    self.snack.show(t("notif_unlock_first"), COLORS["danger"])
+                    raise RuntimeError("Notification requires unlock")
+                await self.service.refresh_state_tasks()
+                book = self.state.get_task_by_id(task_id, pending_only=True)
+                if book and book.reading_since:
+                    if action_id == "reading_start":
+                        await start_timer(book)
+                    else:
+                        event_bus.emit(AppEvent.TASK_STATS_REQUESTED, book)
+            await guard_task_action(open_reading, generation=generation)()
+            return
+
+        if action_id == "open_unassigned" or payload.get("kind") == "unassigned_review":
+            async def open_unassigned():
+                self.nav_manager.select_nav(NavItem.UNASSIGNED)
+                await self.tasks_view._refresh_async()
+                await notification_service.reschedule_digests()
+            await open_unassigned()
+            return
+
         if action_id in {"task_complete_with_time", "task_cancel"}:
             async def open_task_action():
                 self.nav_manager.navigate_to(PageType.TASKS)
                 if notification_service._is_app_locked():
                     self.snack.show(t("notif_unlock_first"), COLORS["danger"])
-                    return
+                    raise RuntimeError("Notification requires unlock")
                 await self.service.refresh_state_tasks()
-                task = self.state.get_task_by_id(task_id)
-                if task is not None and task.completed_at is None:
+                task = self.state.get_task_by_id(task_id, pending_only=True)
+                if task is not None:
                     event_bus.emit(
                         AppEvent.TASK_COMPLETE_WITH_TIME_REQUESTED
                         if action_id == "task_complete_with_time" else AppEvent.TASK_FAIL_REQUESTED,
                         task,
                     )
-            self.page.run_task(guard_task_action(open_task_action, generation))
+            await guard_task_action(open_task_action, generation=generation)()
             return
 
         if action_id in {"task_done", "task_postpone_1d"}:
-            async def _apply_task_action() -> None:
-                result = await notification_service.handle_task_notification_action(action_id, task_id, payload)
-                if result == "done":
-                    self.snack.show(t("notif_task_done"))
-                elif result == "postponed":
-                    self.snack.show(t("notif_task_postponed"))
-                elif result == "locked":
-                    self.nav_manager.navigate_to(PageType.TASKS)
-                    self.snack.show(t("notif_unlock_first"), COLORS["danger"])
-                elif result in {"missing", "noop"}:
-                    self.page.update()
+            result = await notification_service.handle_task_notification_action(action_id, task_id, generation, payload)
+            if result == "done":
+                self.snack.show(t("notif_task_done"))
+            elif result == "postponed":
+                self.snack.show(t("notif_task_postponed"))
+            elif result == "locked":
+                self.nav_manager.navigate_to(PageType.TASKS)
+                self.snack.show(t("notif_unlock_first"), COLORS["danger"])
+                raise RuntimeError("Notification requires unlock")
+            elif result in {"missing", "noop"}:
+                self.page.update()
 
-            self.page.run_task(_apply_task_action)
             return
 
         if action_id == "open_tasks":
@@ -293,12 +354,12 @@ class TrebnicApp:
                 self.nav_manager.navigate_to(PageType.TASKS)
                 if notification_service._is_app_locked():
                     self.snack.show(t("notif_unlock_first"), COLORS["danger"])
-                    return
-                task = next((item for item in self.state.tasks if item.id == task_id), None)
+                    raise RuntimeError("Notification requires unlock")
+                task = self.state.get_task_by_id(task_id, pending_only=True)
                 if task is not None:
-                    event_bus.emit(AppEvent.TASK_START_TIMER_REQUESTED, task)
+                    await start_timer(task)
 
-            self.page.run_task(guard_task_action(_start_task, generation))
+            await guard_task_action(_start_task, generation=generation)()
             return
 
         if action_id == "open_task" or payload.get("kind") == "task_nudge":
@@ -325,19 +386,12 @@ class TrebnicApp:
         self.nav_manager.set_project_btns(self.project_btns)
 
     def rebuild_sidebar(self) -> None:
-        """Rebuild the sidebar with updated project list."""
-        self.project_btns.clear()
-        self.projects_items.controls.clear()
-        for p in self.state.projects:
-            btn = ProjectSidebarItem(p, self.nav_manager.toggle_project)
-            self.project_btns[p.id] = btn
-            self.projects_items.controls.append(btn)
-        # Update scroll/height based on project count
-        num_projects = len(self.state.projects)
-        self.projects_items.scroll = ft.ScrollMode.AUTO if num_projects > 5 else None
-        self.projects_items.height = 200 if num_projects > 5 else None
-        self.nav_manager.set_project_btns(self.project_btns)
+        """Refresh project rows after changes."""
+        self._sync_project_rows()
+        if self.settings_menu is not None:
+            self.settings_menu.items = self._get_settings_items()
         self.event_bus.emit(AppEvent.PROJECT_UPDATED)
+        self.page.update()
 
     def _on_timer_stop(self, e: ft.ControlEvent) -> None:
         """Handle timer stop button click - delegates to timer controller."""
@@ -345,9 +399,18 @@ class TrebnicApp:
 
     async def update_content(self) -> None:
         """Update the main content area based on current state."""
-        # Auto-save note editor if navigating away
-        if hasattr(self, 'note_editor_view') and self.note_editor_view:
-            await self.note_editor_view.save_if_changed()
+        editor = getattr(self, "note_editor_view", None)
+        if editor is not None and editor.note_date is not None:
+            if self.state.current_page == PageType.NOTE_EDITOR and self.state.editing_note_date == editor.note_date:
+                return
+            if not await editor.finish_editing():
+                self.state.current_page = PageType.NOTE_EDITOR
+                self.state.editing_note_date = editor.note_date
+                self.state.selected_nav = NavItem.NOTES
+                self.nav_manager.update_nav()
+                return
+        if self.state.current_page != PageType.NOTE_EDITOR:
+            self.state.editing_note_date = None
 
         if self.state.current_page == PageType.CHAT:
             self.page_content.content = self.chat_view.build()
@@ -362,8 +425,9 @@ class TrebnicApp:
         elif self.state.current_page == PageType.TIME_ENTRIES:
             self.page_content.content = self.time_entries_view.build()
         elif self.state.current_page == PageType.NOTE_EDITOR:
-            self.page_content.content = self.note_editor_view.build()
-            self.note_editor_view.refresh()
+            if editor.note_date is None:
+                self.page_content.content = editor.build()
+                editor.refresh()
         elif self.state.selected_nav == NavItem.CALENDAR:
             await self._refresh_state_and_build_calendar()
         elif self.state.current_page == PageType.NOTES:
@@ -410,7 +474,7 @@ class TrebnicApp:
     def _get_settings_items(self) -> list:
         """Get the settings menu items."""
         items = [
-            ft.PopupMenuItem(content="ChatGPT connection", icon=ft.Icons.LINK,
+            ft.PopupMenuItem(content=t("bridge_title"), icon=ft.Icons.LINK,
                              on_click=self.chatgpt_bridge.show),
             ft.PopupMenuItem(
                 content=t("profile"),
@@ -423,7 +487,7 @@ class TrebnicApp:
                 on_click=self._on_stats_click,
             ),
             ft.PopupMenuItem(
-                content=t("claude_chat"),
+                content=t("relu_chat"),
                 icon=ft.Icons.CHAT,
                 on_click=self._on_chat_click,
             ),
@@ -447,7 +511,7 @@ class TrebnicApp:
                 items.extend([
                     ft.PopupMenuItem(),
                     ft.PopupMenuItem(
-                        content=f"{t('edit')} '{project.name}'",
+                        content=f"{t('edit')} '{project_label(project)}'",
                         icon=ft.Icons.EDIT,
                         on_click=lambda e, p=project: self.project_dialogs.open(p),
                     ),
@@ -522,32 +586,61 @@ class TrebnicApp:
         )
 
     def _build_projects_section(self) -> None:
-        """Build the projects navigation section."""
-        add_project_btn = ft.Container(
-            content=ft.Text("➕", size=14),
-            padding=PADDING_SM,
-            border_radius=5,
-            on_click=self._on_add_project_click,
-            tooltip=t("create_new_project"),
-        )
-
+        """Build expandable project navigation."""
+        guide_left = 32
+        guide_width = ProjectSidebarItem.RAIL_WIDTH
+        arrow_size = 20
+        arrow_left = guide_left + (guide_width - arrow_size) / 2
+        self._project_rows = ft.Column(spacing=0)
+        self.projects_items = ft.Column(controls=[ft.Container(
+            content=self._project_rows, margin=ft.Margin.only(left=guide_left),
+        )], spacing=0)
         self.nav_projects = ft.ListTile(
-            leading=ft.Icon(ft.Icons.FOLDER_OUTLINED),
+            leading=ft.Semantics(expanded=True, content=ft.Icon(ft.Icons.EXPAND_MORE, size=arrow_size)),
             title=ft.Text(t("projects"), size=FONT_SIZE_LG),
-            dense=True,
+            dense=True, min_leading_width=arrow_size, horizontal_spacing=14,
+            visual_density=ft.VisualDensity.STANDARD,
+            content_padding=ft.Padding.only(left=arrow_left, right=16),
             selected_color=COLORS["accent"],
-            trailing=add_project_btn,
+            on_click=self._toggle_projects,
+            trailing=ft.IconButton(icon=ft.Icons.ADD, icon_size=18, width=44, height=44,
+                                   tooltip=t("create_new_project"), on_click=self._on_add_project_click),
         )
+        self._sync_project_rows()
 
-        # Always visible, scrollable if >5 projects
-        project_controls = [self.project_btns[p.id] for p in self.state.projects]
-        self.projects_items = ft.Column(
-            visible=True,
-            spacing=0,
-            controls=project_controls,
-            scroll=ft.ScrollMode.AUTO if len(project_controls) > 5 else None,
-            height=200 if len(project_controls) > 5 else None,  # ~5 items height
-        )
+    def _sync_project_rows(self) -> None:
+        rows = {}
+        for project in self.state.projects:
+            row = self.project_btns.get(project.id)
+            if row is None:
+                row = ProjectSidebarItem(project, self.nav_manager.toggle_project, self.project_dialogs.open)
+            else:
+                row.update_content(project)
+            row.set_selected(project.id in self.state.selected_projects)
+            rows[project.id] = row
+        self.project_btns.clear()
+        self.project_btns.update(rows)
+        self._project_rows.controls = [row.with_color_rail() for row in rows.values()]
+        self._project_rows.scroll = ft.ScrollMode.AUTO if len(rows) > 5 else None
+        self._project_rows.height = 220 if len(rows) > 5 else None
+        self.nav_projects.selected = bool(self.state.selected_projects)
+        self._set_projects_disclosure()
+
+    def _sync_projects_sidebar_labels(self) -> None:
+        self._set_projects_disclosure()
+        for row in self.project_btns.values():
+            row.update_content(row.project)
+
+    def _set_projects_disclosure(self) -> None:
+        expanded = self.projects_items.visible
+        self.nav_projects.leading.expanded = expanded
+        self.nav_projects.leading.content.icon = ft.Icons.EXPAND_MORE if expanded else ft.Icons.CHEVRON_RIGHT
+        self.nav_projects.tooltip = t("collapse_projects" if expanded else "expand_projects")
+
+    def _toggle_projects(self, _) -> None:
+        self.projects_items.visible = not self.projects_items.visible
+        self._set_projects_disclosure()
+        self.page.update()
 
     def _build_nav_content(self) -> None:
         """Build the navigation content column."""

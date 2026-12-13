@@ -24,10 +24,9 @@ async def test_project_colors_unique_on_simultaneous_create_edit_and_restore(ser
 
 
 async def test_migration_reserves_existing_colors_and_is_stable(services):
-    async with db._get_connection() as conn:
+    async with db._transaction() as conn:
         await conn.execute("DROP INDEX idx_projects_color")
         await conn.execute("INSERT INTO projects VALUES ('extra','Extra','','#2196F3')")
-        await conn.commit()
     db._initialized = False
     await db.init_db()
     after = {p["id"]: p["color"] for p in await db.load_projects()}
@@ -45,14 +44,14 @@ async def test_history_suggestion_and_assignment_preserve_completion(services):
     api = TrebnicAPI(services)
     sample = await api.add_task("Gym", project_id="sport")
     task = await api.add_task("Gym")
-    await api.complete_task(task)
+    await api.complete_task(task, duration_seconds=300)
     before = await db.load_task_by_id(task.id)
     assert suggest_project(task, services.state).id == "sport"
     assert suggest_project(Task("Work — report", 0, 0, None, None), services.state).id == "work"
     assert (await db.load_task_by_id(task.id))["project_id"] is None
-    await services.task.assign_project(task, "sport")
+    await api.assign_project(task, "sport")
     after = await db.load_task_by_id(task.id)
     assert after == before | {"project_id": "sport"}
     assert not suggest_project(task, services.state)
-    await services.task.assign_project(sample, "personal")
+    await api.assign_project(sample, "personal")
     assert not suggest_project(Task("Gym", 0, 0, None, None), services.state)

@@ -28,9 +28,16 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional, Awaitable
 
-from database import DatabaseError
+from database import DatabaseError, db
+from i18n import t
 from services.crypto import (
     crypto,
+    compute_key_verification_hash,
+    derive_key,
+    derive_key_argon2,
+    derive_key_pbkdf2,
+    make_field_encryptor,
+    verify_key,
     generate_salt,
     CRYPTO_AVAILABLE,
     wrap_key_for_biometric,
@@ -113,6 +120,9 @@ if _is_android:
 # ============================================================================
 
 SETTING_ENCRYPTION_ENABLED = "encryption_enabled"
+SETTING_FIELDS_MIGRATED = "encryption_fields_migrated"
+STORAGE_MIGRATED = 3
+STORAGE_COMPACTED = 4
 SETTING_ENCRYPTION_SALT = "encryption_salt"           # Base64 encoded salt
 SETTING_KEY_VERIFICATION = "encryption_key_hash"      # Verification hash
 SETTING_PASSKEY_ENABLED = "passkey_enabled"           # Whether passkey is set up
@@ -144,7 +154,7 @@ class AuthConfig:
     salt: Optional[bytes]
     key_verification_hash: Optional[str]
     passkey_enabled: bool
-    kdf_method: str  # "argon2" or "pbkdf2"
+    kdf_method: Optional[str]
 
     @classmethod
     def not_configured(cls) -> "AuthConfig":
@@ -461,9 +471,9 @@ async def _prompt_android_biometric(reason: str) -> BiometricResult:
                 # Build prompt info
                 prompt_info = (
                     BiometricPromptInfo.Builder()
-                    .setTitle("Unlock Trebnic")
+                    .setTitle(t("unlock_trebnic"))
                     .setSubtitle(reason)
-                    .setNegativeButtonText("Cancel")
+                    .setNegativeButtonText(t("cancel"))
                     .build()
                 )
 
@@ -485,36 +495,7 @@ async def _prompt_android_biometric(reason: str) -> BiometricResult:
 
 
 class PasskeyService:
-    """
-    OS-level biometric authentication service.
-
-    Provides cross-platform biometric unlock using:
-    - Windows Hello (Windows 10+)
-    - Touch ID / Face ID (macOS)
-    - Keyring-only fallback (Linux)
-
-    The encryption key is stored in the OS keychain (Credential Manager on Windows,
-    Keychain on macOS, libsecret on Linux). On platforms with biometric support,
-    a biometric prompt is shown before the key is retrieved.
-
-    Security Model:
-    - Key is stored encrypted in OS-level secure storage
-    - On Windows/macOS, biometric verification is required before retrieval
-    - On Linux, keychain access control depends on the desktop environment
-    - If biometrics fail, user falls back to master password
-
-    Usage:
-        passkey = PasskeyService()
-
-        if passkey.is_available:
-            # Store key after password unlock
-            await passkey.store_key_for_biometric(crypto._key, "trebnic-master-key")
-
-            # Later, retrieve with biometric prompt
-            key = await passkey.retrieve_key_with_biometric("trebnic-master-key")
-            if key is not None:
-                # Use key to unlock app
-    """
+    """Prompt before retrieving the wrapping secret. Hardware backing varies."""
 
     def __init__(self) -> None:
         self._available: Optional[bool] = None
@@ -534,8 +515,7 @@ class PasskeyService:
         if _is_android:
             if _check_android_biometric_available():
                 return True, "Fingerprint"
-            # Android without biometric hardware - use keyring only
-            return True, "Keyring"
+            return False, None
 
         if sys.platform == "win32":
             if _check_windows_hello_available():
@@ -543,22 +523,13 @@ class PasskeyService:
         elif sys.platform == "darwin":
             if _check_touchid_available():
                 return True, "Touch ID"
-        elif sys.platform.startswith("linux"):
-            # Linux has keyring but typically no standard biometric API
-            # Return True for keyring-only mode (no biometric prompt)
-            return True, "Keyring"
+
 
         return False, None
 
     @property
     def is_available(self) -> bool:
-        """Check if biometric authentication is available on this platform.
-
-        Returns True if:
-        - keyring library is installed
-        - Platform has biometric support (Windows Hello, Touch ID) OR
-        - Platform supports secure keyring storage (Linux fallback)
-        """
+        """Require a platform prompt and keyring."""
         if self._available is None:
             self._available, self._biometric_type = self._detect_availability()
             if self._available:
@@ -633,6 +604,19 @@ class PasskeyService:
             logger.error(f"Unexpected error storing biometric data: {e}")
             return False
 
+    async def rewrap_key(self, key: bytes) -> tuple[Optional[str], Optional[str]]:
+        if not KEYRING_AVAILABLE:
+            return None, None
+        try:
+            secret = await asyncio.to_thread(keyring.get_password, KEYRING_SERVICE, KEYRING_KEY_ID)
+            if not secret:
+                return None, None
+            salt = generate_salt()
+            wrapped = wrap_key_for_biometric(key, base64.b64decode(secret, validate=True), salt)
+            return wrapped, base64.b64encode(salt).decode("ascii")
+        except (KeyringError, OSError, RuntimeError, ValueError):
+            return None, None
+
     async def retrieve_key_with_biometric(
         self,
         user_id: str,
@@ -653,31 +637,30 @@ class PasskeyService:
         Returns:
             The encryption key if biometric auth succeeds and unwrapping works, None otherwise
         """
-        if not KEYRING_AVAILABLE:
-            logger.warning("Keyring not available")
+        if not self.is_available:
             return None
 
         # First, prompt for biometric authentication on supported platforms
         if _is_android and ANDROID_BIOMETRIC_AVAILABLE:
-            result = await _prompt_android_biometric("Unlock Trebnic")
+            result = await _prompt_android_biometric(t("biometric_prompt_reason"))
             if result != BiometricResult.SUCCESS:
                 logger.info(f"Android biometric authentication failed: {result.value}")
                 return None
 
         elif sys.platform == "win32" and WINDOWS_HELLO_AVAILABLE:
-            result = await _prompt_windows_hello("Unlock Trebnic")
+            result = await _prompt_windows_hello(t("biometric_prompt_reason"))
             if result != BiometricResult.SUCCESS:
                 logger.info(f"Windows Hello authentication failed: {result.value}")
                 return None
 
         elif sys.platform == "darwin" and TOUCHID_AVAILABLE:
-            result = await _prompt_touchid("Unlock Trebnic")
+            result = await _prompt_touchid(t("biometric_prompt_reason"))
             if result != BiometricResult.SUCCESS:
                 logger.info(f"Touch ID authentication failed: {result.value}")
                 return None
 
-        # Linux: no biometric prompt, just retrieve from keyring
-        # The keyring itself may prompt for authentication depending on config
+        else:
+            return None
 
         try:
             # Retrieve biometric secret from keyring
@@ -839,6 +822,7 @@ class AuthService:
         self._config: AuthConfig = AuthConfig.not_configured()
         self._state: AuthState = AuthState.NOT_CONFIGURED
         self._passkey = PasskeyService()
+        self._storage_cleanup_task = None
         self._initialized = True
 
     @property
@@ -858,13 +842,7 @@ class AuthService:
 
     @property
     def is_passkey_available(self) -> bool:
-        """Check if biometric auth is available on this platform.
-
-        Returns True if keyring is installed and either:
-        - Windows Hello is available (Windows)
-        - Touch ID is available (macOS)
-        - Keyring backend is available (Linux)
-        """
+        """Check prompt availability."""
         return self._passkey.is_available
 
     @property
@@ -877,7 +855,7 @@ class AuthService:
         """Get the name of the available biometric type.
 
         Returns:
-            "Windows Hello", "Touch ID", "Keyring", or None if not available
+            Platform prompt name or None
         """
         return self._passkey.biometric_type
 
@@ -891,15 +869,15 @@ class AuthService:
 
         Call this on app startup to determine initial auth state.
         """
+        prior_config = self._config
         encryption_enabled = await self._get_setting(SETTING_ENCRYPTION_ENABLED, False)
         salt_b64 = await self._get_setting(SETTING_ENCRYPTION_SALT, None)
         key_hash = await self._get_setting(SETTING_KEY_VERIFICATION, None)
         passkey_enabled = await self._get_setting(SETTING_PASSKEY_ENABLED, False)
-        kdf_method = await self._get_setting(
-            SETTING_KDF_METHOD,
-            "argon2" if crypto.uses_argon2 else "pbkdf2"
-        )
+        kdf_method = await self._get_setting(SETTING_KDF_METHOD, None)
 
+        if self._config is not prior_config:
+            return
         salt = base64.b64decode(salt_b64) if salt_b64 else None
 
         self._config = AuthConfig(
@@ -910,79 +888,122 @@ class AuthService:
             kdf_method=kdf_method
         )
 
-        # Determine initial state
-        if not encryption_enabled or salt is None or key_hash is None:
+        crypto.protection_enabled = encryption_enabled or salt is not None or key_hash is not None
+        self._config.encryption_enabled = crypto.protection_enabled
+        crypto.lock()
+        if not encryption_enabled and salt is None and key_hash is None:
             self._state = AuthState.NOT_CONFIGURED
         else:
             self._state = AuthState.LOCKED
+            await self._finish_storage_cleanup()
+
+    async def _finish_storage_cleanup(self):
+        if not await db.compact_encrypted_storage() and self._storage_cleanup_task is None:
+            self._storage_cleanup_task = asyncio.create_task(self._retry_storage_cleanup())
+
+    async def _retry_storage_cleanup(self):
+        delay = 1
+        try:
+            while True:
+                await asyncio.sleep(delay)
+                if await db.compact_encrypted_storage():
+                    return
+                delay = min(delay * 2, 60)
+        finally:
+            self._storage_cleanup_task = None
+
+    async def _change_protection(self, password, old_key, migrate):
+        old_config = self._config
+        new_config = AuthConfig.not_configured()
+        key = None
+        wrapped = None
+        wrapping_salt = None
+        if password is not None:
+            salt = generate_salt()
+            key = derive_key(password, salt)
+            new_config = AuthConfig(True, salt, compute_key_verification_hash(key), False, new_config.kdf_method)
+            if old_config.passkey_enabled:
+                wrapped, wrapping_salt = await self._passkey.rewrap_key(key)
+                new_config.passkey_enabled = wrapped is not None
+
+        settings = {
+            SETTING_ENCRYPTION_ENABLED: new_config.encryption_enabled,
+            SETTING_ENCRYPTION_SALT: base64.b64encode(new_config.salt).decode("ascii") if new_config.salt else None,
+            SETTING_KEY_VERIFICATION: new_config.key_verification_hash,
+            SETTING_KDF_METHOD: new_config.kdf_method,
+            SETTING_FIELDS_MIGRATED: STORAGE_MIGRATED if key is not None else False,
+            SETTING_PASSKEY_ENABLED: new_config.passkey_enabled,
+            SETTING_BIOMETRIC_WRAPPED_KEY: wrapped,
+            SETTING_BIOMETRIC_SALT: wrapping_salt,
+        }
+        decrypt = crypto.make_field_decryptor(old_key) if old_key is not None else None
+        encrypt = make_field_encryptor(key) if key is not None else None
+
+        async def apply():
+            await migrate(decrypt, encrypt, settings=settings, expected_verifier=old_config.key_verification_hash)
+            if key is None:
+                crypto.lock()
+                self._state = AuthState.NOT_CONFIGURED
+            else:
+                crypto.set_key(key)
+                self._state = AuthState.UNLOCKED
+            crypto.protection_enabled = new_config.encryption_enabled
+            self._config = new_config
+            if key is not None:
+                await self._finish_storage_cleanup()
+
+        # Finish the key switch even if the dialog closes during SQLite commit.
+        operation = asyncio.create_task(apply())
+        try:
+            await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            await operation
+            raise
 
     async def setup_master_password(self, password: str) -> None:
-        """Set up encryption with a new master password.
-
-        This should be called during first-time setup.
-        After calling this, the app is unlocked and encryption is enabled.
-
-        Args:
-            password: The user's chosen master password
-
-        Raises:
-            AuthError: If encryption library is not available
-        """
+        """Protect existing records and future writes."""
         if not CRYPTO_AVAILABLE:
-            raise AuthError(
-                "Encryption not available. Install 'cryptography' package: "
-                "pip install cryptography"
+            raise AuthError("Encryption is unavailable")
+        if self.is_encryption_enabled:
+            raise DatabaseError("Encryption is already enabled")
+        await self._change_protection(password, None, db.reencrypt_all_data)
+
+    def _password_key(self, password: str) -> Optional[bytes]:
+        config = self._config
+        if config.salt is None or config.key_verification_hash is None:
+            return None
+        if config.kdf_method not in ("argon2", "pbkdf2", None):
+            return None
+        if config.kdf_method != "pbkdf2" and crypto.uses_argon2:
+            key = derive_key_argon2(password, config.salt)
+            if verify_key(key, config.key_verification_hash):
+                return key
+        if config.kdf_method != "argon2":
+            key = derive_key_pbkdf2(password, config.salt)
+            if verify_key(key, config.key_verification_hash):
+                return key
+        return None
+
+    async def _unlock_key(self, key: bytes) -> bool:
+        config = self._config
+        migration = await self._get_setting(SETTING_FIELDS_MIGRATED, False)
+        if migration not in (STORAGE_MIGRATED, STORAGE_COMPACTED):
+            await db.reencrypt_all_data(
+                crypto.make_field_decryptor(key), make_field_encryptor(key), settings={SETTING_FIELDS_MIGRATED: STORAGE_MIGRATED},
+                expected_verifier=config.key_verification_hash, keep_encrypted=True,
             )
-
-        # Generate new salt
-        salt = generate_salt()
-
-        # Derive key and get verification hash
-        crypto.derive_key_from_password(password, salt)
-        key_hash = crypto.get_key_verification_hash()
-
-        # Determine KDF method used
-        kdf_method = "argon2" if crypto.uses_argon2 else "pbkdf2"
-
-        # Save to settings
-        await self._set_setting(SETTING_ENCRYPTION_ENABLED, True)
-        await self._set_setting(SETTING_ENCRYPTION_SALT, base64.b64encode(salt).decode('utf-8'))
-        await self._set_setting(SETTING_KEY_VERIFICATION, key_hash)
-        await self._set_setting(SETTING_KDF_METHOD, kdf_method)
-
-        # Update local config
-        self._config = AuthConfig(
-            encryption_enabled=True,
-            salt=salt,
-            key_verification_hash=key_hash,
-            passkey_enabled=False,
-            kdf_method=kdf_method
-        )
+        if self._config is not config:
+            return False
+        crypto.set_key(key)
         self._state = AuthState.UNLOCKED
+        if migration != STORAGE_COMPACTED:
+            await self._finish_storage_cleanup()
+        return True
 
     async def unlock_with_password(self, password: str) -> bool:
-        """Unlock the app with the master password.
-
-        Args:
-            password: The user's master password
-
-        Returns:
-            True if unlock succeeded, False if password is wrong
-        """
-        if self._config.salt is None or self._config.key_verification_hash is None:
-            logger.error("Cannot unlock - encryption not configured")
-            return False
-
-        # Derive key from password
-        crypto.derive_key_from_password(password, self._config.salt)
-
-        # Verify the key
-        if not crypto.verify_key(self._config.key_verification_hash):
-            crypto.lock()  # Clear the wrong key
-            return False
-
-        self._state = AuthState.UNLOCKED
-        return True
+        """Unlock protected records with the stored derivation method."""
+        key = self._password_key(password)
+        return key is not None and await self._unlock_key(key)
 
     async def unlock_with_passkey(self) -> bool:
         """Unlock the app using biometric authentication.
@@ -995,12 +1016,6 @@ class AuthService:
         2. Wrapped key from database
         """
         if not self._passkey.is_available or not self._config.passkey_enabled:
-            return False
-
-        # Check if we have a stored biometric secret
-        has_key = await self._passkey.has_stored_key(KEYRING_KEY_ID)
-        if not has_key:
-            logger.warning("No stored biometric secret for unlock")
             return False
 
         # Retrieve and unwrap key with biometric prompt
@@ -1017,17 +1032,11 @@ class AuthService:
             return False
 
         # Set up crypto with the retrieved key
-        from services.crypto import verify_key, CRYPTO_AVAILABLE
         if not verify_key(key, self._config.key_verification_hash):
             logger.warning("Retrieved key failed verification")
             return False
 
-        # Key is valid - unlock the app
-        crypto.set_key(key)
-
-        self._state = AuthState.UNLOCKED
-        logger.info("Unlocked via biometric authentication")
-        return True
+        return await self._unlock_key(key)
 
     def lock(self) -> None:
         """Lock the app, clearing the encryption key from memory."""
@@ -1037,124 +1046,21 @@ class AuthService:
         else:
             self._state = AuthState.NOT_CONFIGURED
 
-    async def change_master_password(
-        self,
-        old_password: str,
-        new_password: str,
-        reencrypt_data_fn: Optional[Callable[
-            [Callable[[str], Optional[str]], Callable[[str], str]],
-            Awaitable[tuple]
-        ]] = None
-    ) -> bool:
-        """Change the master password.
-
-        This re-encrypts all data with the new key.
-
-        Args:
-            old_password: Current master password (for verification)
-            new_password: New master password to set
-            reencrypt_data_fn: Optional async function to re-encrypt data.
-                              Signature: (decrypt_fn, encrypt_fn) -> (tasks_count, projects_count)
-                              If not provided, only password is changed (data loss warning!).
-
-        Returns:
-            True if password changed successfully, False if old password wrong
-        """
-        # Verify old password and derive old key
-        if not await self.unlock_with_password(old_password):
+    async def change_master_password(self, old_password: str, new_password: str,
+                                     reencrypt_data_fn=None) -> bool:
+        """Rotate the master password and protected fields together."""
+        old_key = self._password_key(old_password)
+        if old_key is None:
             return False
-
-        # Capture old-key decryption before swapping to new key
-        decrypt_with_old_key = crypto.make_field_decryptor()
-
-        # Swap to new key, keeping a restore callable for rollback
-        salt = generate_salt()
-        restore_key = crypto.swap_key(new_password, salt)
-        key_hash = crypto.get_key_verification_hash()
-        kdf_method = "argon2" if crypto.uses_argon2 else "pbkdf2"
-
-        # Create encrypt function that uses the new key
-        def encrypt_with_new_key(plaintext: str) -> str:
-            """Encrypt a value using the new key."""
-            return crypto.encrypt_field(plaintext)
-
-        # Re-encrypt all data if function provided
-        if reencrypt_data_fn is not None:
-            try:
-                tasks_count, projects_count = await reencrypt_data_fn(
-                    decrypt_with_old_key,
-                    encrypt_with_new_key
-                )
-                logger.info(f"Re-encrypted {tasks_count} tasks and {projects_count} projects")
-            except DatabaseError as e:
-                restore_key()
-                logger.error(f"Re-encryption failed, rolled back: {e}")
-                raise
-
-        # Save new credentials to settings
-        await self._set_setting(SETTING_ENCRYPTION_SALT, base64.b64encode(salt).decode('utf-8'))
-        await self._set_setting(SETTING_KEY_VERIFICATION, key_hash)
-        await self._set_setting(SETTING_KDF_METHOD, kdf_method)
-
-        # Update local config
-        self._config.salt = salt
-        self._config.key_verification_hash = key_hash
-        self._config.kdf_method = kdf_method
-
-        logger.info("Master password changed successfully")
+        await self._change_protection(new_password, old_key, reencrypt_data_fn or db.reencrypt_all_data)
         return True
 
-    async def disable_encryption(
-        self,
-        password: str,
-        decrypt_data_fn: Optional[Callable[
-            [Callable[[str], Optional[str]], Callable[[str], str]],
-            Awaitable[tuple]
-        ]] = None
-    ) -> bool:
-        """Disable encryption and remove master password.
-
-        This decrypts all data before disabling encryption so data is preserved.
-
-        Args:
-            password: Master password for verification
-            decrypt_data_fn: Optional async function to decrypt all data.
-                            Signature: (decrypt_fn, identity_fn) -> (tasks_count, projects_count)
-                            If not provided, encrypted data will become unreadable.
-
-        Returns:
-            True if disabled successfully, False if password wrong
-        """
-        # Verify password
-        if not await self.unlock_with_password(password):
+    async def disable_encryption(self, password: str, decrypt_data_fn=None) -> bool:
+        """Decrypt protected fields and remove their credentials atomically."""
+        key = self._password_key(password)
+        if key is None:
             return False
-
-        # Decrypt all data if function provided
-        if decrypt_data_fn is not None:
-            def decrypt_fn(encrypted: str) -> Optional[str]:
-                return crypto.decrypt_field(encrypted)
-
-            def identity_fn(plaintext: str) -> str:
-                """Return plaintext as-is (no encryption)."""
-                return plaintext
-
-            try:
-                tasks_count, projects_count = await decrypt_data_fn(decrypt_fn, identity_fn)
-                logger.info(f"Decrypted {tasks_count} tasks and {projects_count} projects")
-            except DatabaseError as e:
-                logger.error(f"Failed to decrypt data: {e}")
-                raise
-
-        await self._set_setting(SETTING_ENCRYPTION_ENABLED, False)
-        await self._set_setting(SETTING_ENCRYPTION_SALT, None)
-        await self._set_setting(SETTING_KEY_VERIFICATION, None)
-        await self._set_setting(SETTING_PASSKEY_ENABLED, False)
-
-        crypto.lock()
-        self._config = AuthConfig.not_configured()
-        self._state = AuthState.NOT_CONFIGURED
-
-        logger.info("Encryption disabled")
+        await self._change_protection(None, key, decrypt_data_fn or db.reencrypt_all_data)
         return True
 
     async def enable_passkey(self, password: str) -> bool:
@@ -1214,6 +1120,15 @@ class AuthService:
         return True
 
     @classmethod
+    def forget_configuration(cls) -> None:
+        crypto.lock()
+        crypto.protection_enabled = False
+        instance = cls._instance
+        if instance is not None:
+            instance._config = AuthConfig.not_configured()
+            instance._state = AuthState.NOT_CONFIGURED
+
+    @classmethod
     def reset_instance(cls) -> None:
         """Reset the singleton instance.
 
@@ -1223,7 +1138,10 @@ class AuthService:
         """
         with cls._instance_lock:
             if cls._instance is not None:
+                if cls._instance._storage_cleanup_task is not None:
+                    cls._instance._storage_cleanup_task.cancel()
                 cls._instance.lock()
+                crypto.protection_enabled = False
                 cls._instance._initialized = False
                 cls._instance = None
 

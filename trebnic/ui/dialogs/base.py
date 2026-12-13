@@ -14,6 +14,7 @@ def open_dialog(
     title: str, 
     content: ft.Control, 
     make_actions: Callable[[Callable[[], None]], List[ft.Control]], 
+    *, scrollable: bool = False, inset_padding: Optional[ft.Padding] = None,
 ) -> Tuple[ft.AlertDialog, Callable[[], None]]: 
     holder: List[Optional[ft.AlertDialog]] = [None] 
 
@@ -27,13 +28,15 @@ def open_dialog(
         content=content, 
         actions=make_actions(close), 
         actions_alignment=ft.MainAxisAlignment.END, 
+        scrollable=scrollable,
+        inset_padding=inset_padding,
     ) 
     page.show_dialog(holder[0])
     return holder[0], close
 
 
 def create_option_item(
-    icon: str, 
+    icon: ft.IconData | ft.Control,
     text: str, 
     on_click: Callable[[ft.ControlEvent], None], 
     color: str = COLORS["accent"], 
@@ -42,7 +45,7 @@ def create_option_item(
 ) -> ft.Control: 
     row = ft.Row(
         [ 
-            ft.Icon(icon, size=18, color=color), 
+            icon if isinstance(icon, ft.Control) else ft.Icon(icon, size=18, color=color),
             ft.Text(text, size=14, color=text_color, expand=not as_popup), 
         ], 
         spacing=SPACING_XL,
@@ -63,4 +66,4 @@ def create_option_item(
         border_radius=8,
         ink=True,
         on_click=on_click,
-    ) 
+    )

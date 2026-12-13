@@ -8,6 +8,9 @@ import os
 import shutil
 import subprocess
 
+if sys.version_info < (3, 14):
+    raise SystemExit("Trebnic necesită Python 3.14 sau mai nou. / Trebnic requires Python 3.14 or newer.")
+
 _app_dir = os.path.dirname(os.path.abspath(__file__))
 if _app_dir not in sys.path:
     sys.path.insert(0, _app_dir)

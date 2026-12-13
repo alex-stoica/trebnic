@@ -6,7 +6,7 @@ import pytest
 from api import TrebnicAPI
 from config import RecurrenceFrequency
 from core import ServiceContainer
-from database import db
+from database import db, DatabaseError
 from events import AppEvent, event_bus
 from models.entities import DailyNote, Task, TimeEntry
 
@@ -326,7 +326,7 @@ class TestRecurrence:
 
     async def test_set_recurrence_with_until(self, api: TrebnicAPI):
         task = await api.add_task("Limited recurrence")
-        until = date(2026, 6, 1)
+        until = date.today() + timedelta(days=30)
         await api.set_recurrence(task, RecurrenceFrequency.DAYS, until=until)
         assert task.recurrence_end_type == "on_date"
         assert task.recurrence_end_date == until
@@ -455,6 +455,26 @@ class TestGetTimeEntries:
 
 
 class TestCanonicalSpent:
+    async def test_failed_recompute_then_retry_records_time_once(self, api, monkeypatch):
+        task = await api.add_task("Reading")
+        ended = datetime(2026, 2, 20, 15)
+        recompute = db._recompute_spent_in_conn
+
+        async def fail_after_recompute(conn, task_id):
+            await recompute(conn, task_id)
+            raise DatabaseError("Simulated recompute failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "_recompute_spent_in_conn", fail_after_recompute)
+            with pytest.raises(DatabaseError, match="Simulated recompute failure"):
+                await api.log_time(task, 600, ended_at=ended)
+
+        assert await db.load_time_entries_for_task(task.id) == []
+        assert (await db.load_task_by_id(task.id))["spent_seconds"] == task.spent_seconds == 0
+        await api.log_time(task, 600, ended_at=ended)
+        assert len(await db.load_time_entries_for_task(task.id)) == 1
+        assert (await db.load_task_by_id(task.id))["spent_seconds"] == task.spent_seconds == 600
+
     async def test_log_time_no_double_count(self, api: TrebnicAPI):
         task = await api.add_task("Track once")
         await api.log_time(task, duration_seconds=1200)

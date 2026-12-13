@@ -11,6 +11,7 @@ from config import (
     BORDER_RADIUS,
     FONT_SIZE_BASE,
     FONT_SIZE_MD,
+    FONT_SIZE_XL,
     PADDING_3XL,
     PADDING_LG,
     PageType,
@@ -34,7 +35,7 @@ class HelpPage:
         return ft.Container(
             content=ft.Column(
                 [
-                    ft.Text(title, weight="bold", size=FONT_SIZE_MD),
+                    ft.Text(title, weight="bold", size=FONT_SIZE_XL),
                     *content,
                 ],
                 spacing=6,

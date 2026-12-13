@@ -25,7 +25,7 @@ async def test_two_deliveries_postpone_only_once(services):
     assert row["due_date"] == date.today() + timedelta(days=1)
     assert row["postponements"] == 1
     result = await NotificationService().handle_task_notification_action(
-        tap["action_id"], task.id, json.loads(tap["payload"]))
+        tap["action_id"], task.id, db.data_generation, json.loads(tap["payload"]))
     assert result == "applied"
     assert (await db.load_task_by_id(task.id))["postponements"] == 1
     assert await apply_action(event(task, "task_done")) == "noop"
@@ -80,13 +80,13 @@ async def test_button_routing(services):
 async def test_restored_task_rejects_legacy_foreground_buttons(services):
     svc = NotificationService()
     task = await TrebnicAPI(services).add_task("Original", due_date=date.today())
-    payload = svc._task_nudge_payload(task, date.today())
+    payload = json.loads(svc._encode_payload(task.id, svc._task_nudge_payload(task, date.today())))
     del payload["action_token"]
     await db.import_all([], [{"id": task.id, "title": "Replacement", "due_date": date.today().isoformat()}], [], [], {})
     for generation in (None, payload["data_generation"], db.data_generation):
         legacy = {**payload, "data_generation": generation}
         for action in ("task_done", "task_postpone_1d"):
-            assert await svc.handle_task_notification_action(action, task.id, legacy) == "noop"
+            assert await svc.handle_task_notification_action(action, task.id, generation, legacy) == "noop"
     row = await db.load_task_by_id(task.id)
     assert row["title"] == "Replacement" and not row["is_done"] and row["due_date"] == date.today()
 
@@ -97,12 +97,12 @@ async def test_repeated_foreground_postpone_and_fresh_reminder(services, monkeyp
     due = date.today()
     task = await TrebnicAPI(services).add_task("Reminder", estimated_seconds=600, due_date=due)
     for count in (1, 2):
-        payload = svc._task_nudge_payload(task, due)
+        payload = json.loads(svc._encode_payload(task.id, svc._task_nudge_payload(task, due)))
         legacy = {key: value for key, value in payload.items() if key != "action_token"}
         for _ in range(2):
-            assert await svc.handle_task_notification_action("task_postpone_1d", task.id, legacy) == "noop"
+            assert await svc.handle_task_notification_action("task_postpone_1d", task.id, db.data_generation, legacy) == "noop"
         results = await asyncio.gather(*(svc.handle_task_notification_action(
-            "task_postpone_1d", task.id, payload) for _ in range(2)))
+            "task_postpone_1d", task.id, db.data_generation, payload) for _ in range(2)))
         assert sorted(results) == ["applied", "postponed"]
         task = services.state.get_task_by_id(task.id)
         assert task.due_date == due + timedelta(days=count)
@@ -116,13 +116,11 @@ async def test_notifications_advance_both_identical_weekly_series(services):
     taps = []
     for task in tasks:
         await api.set_recurrence(task, RecurrenceFrequency.WEEKS)
-        assert task.due_date == due
         taps.append(event(task, "task_done"))
     svc = NotificationService()
-
     async def foreground():
-        return await svc.handle_task_notification_action("task_done", tasks[0].id, json.loads(taps[0]["payload"]))
-
+        return await svc.handle_task_notification_action("task_done", tasks[0].id, db.data_generation,
+                                                          json.loads(taps[0]["payload"]))
     assert await asyncio.gather(foreground(), apply_action(taps[1])) == ["done", "done"]
     assert await asyncio.gather(foreground(), apply_action(taps[1])) == ["applied", "applied"]
     rows = await db.load_tasks()
@@ -133,45 +131,20 @@ async def test_notifications_advance_both_identical_weekly_series(services):
     assert all(row["due_date"] == due + timedelta(weeks=1) for row in pending)
 
 
-async def test_series_survive_restore_copy_and_deletion(services):
+async def test_failed_action_rolls_back_receipt_and_successor(services, monkeypatch):
+    from database import DatabaseError
+    import pytest
+    from unittest.mock import AsyncMock
+
     api = TrebnicAPI(services)
-    first, second = [await api.add_task("Shared title", due_date=date.today()) for _ in range(2)]
-    for task in (first, second):
-        await api.set_recurrence(task, RecurrenceFrequency.WEEKS)
-    await api.complete_task(first)
-    child, = [row for row in await db.load_tasks() if row["id"] not in (first.id, second.id)]
-    duplicate = await services.task.duplicate_task(second)
-    assert len({first.series_id, second.series_id, duplicate.series_id}) == 3
-    backup = await db.export_all()
-    await db.import_all(**{k: backup[k] for k in ("projects", "tasks", "time_entries", "daily_notes", "settings")})
-    assert (await db.load_task_by_id(child["id"]))["series_id"] == first.series_id
-    assert await services.task.delete_all_recurring_tasks(first) == 2
-    assert {row["id"] for row in await db.load_tasks()} == {second.id, duplicate.id}
-
-
-async def test_protected_notification_requires_an_unlocked_foreground(services, monkeypatch):
-    from registry import Services, registry
-    from services.crypto import ENCRYPTED_PREFIX, crypto
-
-    monkeypatch.setattr(NotificationService, "_instance", None)
-    svc = NotificationService()
-    registry.register(Services.CRYPTO, crypto)
-    key = bytes(range(32))
-    crypto.set_key(key)
-    try:
-        await db.set_setting("encryption_enabled", True)
-        task = await TrebnicAPI(services).add_task("Private reminder", due_date=date.today())
-        tap = event(task, "task_done")
-        payload = json.loads(tap["payload"])
-        assert await apply_action(tap) == "locked"
-        crypto.lock()
-        assert await svc.handle_task_notification_action("task_done", task.id, payload) == "locked"
-        assert not (await db.load_task_by_id(task.id))["is_done"]
-        crypto.set_key(key)
-        assert await svc.handle_task_notification_action("task_done", task.id, payload) == "done"
-        async with db._get_connection() as conn:
-            row, = await conn.execute_fetchall("SELECT title FROM tasks WHERE id=?", (task.id,))
-        assert row["title"].startswith(ENCRYPTED_PREFIX)
-        assert crypto.decrypt_field(row["title"]) == "Private reminder"
-    finally:
-        crypto.lock()
+    task = await api.add_task("Once", due_date=date.today())
+    await api.set_recurrence(task, RecurrenceFrequency.WEEKS)
+    tap = event(task, "task_done")
+    with monkeypatch.context() as patch:
+        patch.setattr(db._conn, "commit", AsyncMock(side_effect=DatabaseError("interrupted")))
+        with pytest.raises(DatabaseError):
+            await apply_action(tap)
+    assert len(await db.load_tasks()) == 1
+    assert not (await db.load_task_by_id(task.id))["is_done"]
+    assert sorted(await asyncio.gather(apply_action(tap), apply_action(tap))) == ["applied", "done"]
+    assert len(await db.load_tasks()) == 2

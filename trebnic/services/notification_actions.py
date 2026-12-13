@@ -8,7 +8,7 @@ from pathlib import Path
 import database
 from config import MIN_TIMER_SECONDS
 from database import db
-from database.helpers import DATA_GENERATION_SETTING, LockedDataWriteError, _deserialize_task_row
+from database.helpers import DATA_GENERATION_SETTING, _deserialize_task_row, claim_notification
 from events import AppEvent, event_bus
 from models.entities import TimeEntry
 from registry import Services, registry
@@ -61,7 +61,7 @@ async def apply_action(event, *, live=False):
         payload = json.loads(event.get("payload", ""))
     except (TypeError, ValueError):
         return "noop"
-    return await apply_task_action(action, payload, live=live)
+    return await apply_task_action(action, payload, live=live, foreground=live)
 
 
 def _unlocked_foreground(foreground):
@@ -97,8 +97,7 @@ async def apply_task_action(action, payload, *, live, foreground=False):
                 "SELECT key,value FROM settings WHERE key IN (?,?)", (DATA_GENERATION_SETTING, "encryption_enabled")))
             if generation != int(settings.get(DATA_GENERATION_SETTING, 0)):
                 return "noop"
-            protected = json.loads(settings.get("encryption_enabled", "false"))
-            if protected and not _unlocked_foreground(foreground):
+            if json.loads(settings.get("encryption_enabled", "false")) and not _unlocked_foreground(foreground):
                 return "locked"
             if await conn.execute_fetchall("SELECT 1 FROM notification_actions WHERE token=?", (token,)):
                 return "applied"
@@ -107,7 +106,10 @@ async def apply_task_action(action, payload, *, live, foreground=False):
                 return "missing"
             if rows[0]["is_done"] or rows[0]["is_draft"] or rows[0]["due_date"] != payload["due_date"]:
                 return "noop"
-            await conn.execute("INSERT INTO notification_actions(token) VALUES (?)", (token,))
+            if action == "task_postpone_1d" and rows[0]["reading_since"] and rows[0]["due_date"] is None:
+                return "noop"
+            if not await claim_notification(conn, token):
+                return "applied"
             previous = rows[0]
             task = _deserialize_task_row(previous)
             if action == "task_done":
@@ -119,17 +121,15 @@ async def apply_task_action(action, payload, *, live, foreground=False):
                 task["due_date"] = (task["due_date"] or date.today()) + timedelta(days=1)
                 await db._save_task(conn, task, previous)
                 result = "postponed"
-            if protected and not _unlocked_foreground(foreground):
-                raise LockedDataWriteError("Profile locked during notification action")
         if live:
             from models.entities import Task
 
             service = registry.get(Services.TASK)
-            updated = Task.from_dict(task)
             current = service.state.get_task_by_id(task_id)
             if current is not None:
-                current.__dict__.update(vars(updated))
+                service._sync_task(current, task)
             await service.refresh_state_tasks()
+            updated = Task.from_dict(task)
             if result == "done":
                 event_bus.emit(AppEvent.TASK_COMPLETED, updated)
                 if successor:
@@ -151,7 +151,7 @@ async def listen(service):
             result = "locked" if service._is_app_locked() else await apply_action(event, live=True)
             if result in ("done", "postponed", "applied"):
                 await service._run_reschedule_now()
-            writer.write(b"ok\n")
+            writer.write(b"locked\n" if result == "locked" else b"ok\n")
             await writer.drain()
         finally:
             writer.close()
@@ -167,6 +167,8 @@ async def handle(item):
             reader, writer = await asyncio.open_unix_connection(_socket_path())
         except (FileNotFoundError, ConnectionRefusedError):
             result = await apply_action(item.payload)
+            if result == "locked":
+                raise RetryWork()
             if result in ("done", "postponed", "applied"):
                 await _rebuild_alarms(item.payload)
         else:

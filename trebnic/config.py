@@ -33,6 +33,8 @@ DIGEST_NOTIFICATION_ID = 9000
 PREVIEW_NOTIFICATION_ID = 9001
 OVERDUE_NOTIFICATION_ID = 9002
 TIMER_NOTIFICATION_ID = 9003
+UNASSIGNED_REVIEW_NOTIFICATION_ID = 9004
+READING_NOTIFICATION_ID = 9005
 INACTIVITY_NOTIFICATION_ID = 3000000
 TASK_NUDGE_NOTIFICATION_ID = 20000
 TASK_NUDGE_SUMMARY_NOTIFICATION_ID = 20099
@@ -55,6 +57,7 @@ class NavItem(Enum):
     CALENDAR = "calendar"
     NOTES = "notes"
     PROJECTS = "projects"
+    UNASSIGNED = "unassigned"
 
 
 class TaskFilter(Enum):
@@ -88,16 +91,17 @@ DURATION_KNOB_MAX_MINUTES = 500
 PROJECT_ICONS = [
     "📁", "🏃", "💼", "🧹", "📚", "🎮", "🎨", "🏠", "💡", "🎯",
     "🚀", "⭐", "🔥", "💎", "🌟", "🎵", "📱", "💻", "🎬", "📷",
-    "✈️", "🏋️", "🍕", "☕", "🛒", "💰", "📊", "🔧", "📝", "🎓",
+    "✈️", "🏋️", "🍕", "🥐", "☕", "🛒", "💰", "📊", "🔧", "📝", "🎓",
     "🔔", "👥", "💊", "🌱", "🔒", "⏳", "💬", "⚡", "📍", "📋",
     "🏆", "📅", "🤝", "📈", "🧘", "🌍", "🧪", "🔑", "🛠️", "📣",
     "🏥", "🖊️", "🎁", "🧳", "📦", "🎭", "🧠", "🛡️", "🎸", "📡",
-    "🩺", "🩹", "🦷", "💤", "💃", "🚴", "🧶", "⛺", "🧩", "❤️",
+    "🩺", "⚕️", "🦷", "💤", "💃", "🚴", "🧶", "⛺", "🧩", "❤️",
     "🎲", "🪴", "🏊", "🏛️", "📜", "🎻", "🩰", "🗺️", "🐶", "🤓",
     "🍳", "🧱", "⚖️", "✒️", "💸", "🪢", "🔨", "🕸️", "🍼", "🥂" ,
     "📖", "🔍", "🌐", "✍️", "🎤", "👪", "👶", "🐱", "💍", "☯️",
     "🥗", "🍽️", "🧮", "🧼", "🗑️", "🧾", "🛍️", "⏰", "🚗", "🚆",
-    "🧲", "🌙", "💧", "🎧", "✂️", "🎫", "📌", "📎", "🚦", "🧭"
+    "🧲", "🌙", "💧", "🎧", "✂️", "🎫", "📌", "📎", "🚦", "🧭",
+    "🏷️", "🎛️",
 ]
  
 PROJECT_COLORS = [
@@ -157,31 +161,65 @@ BACKGROUND_LOCK_TIMEOUT = 300  # 5 minutes
 # UI CONSTANTS - Layout, colors, dimensions (Flet UI only)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Fixed Material roles let existing controls follow each page's theme.
+_PALETTE = {
+    # Trebnic role: (Material role, classic, petrol and gold).
+    "accent": ("primary_fixed", "#4a9eff", "#D6A541"),
+    "on_accent": ("on_primary_fixed", "#FFFFFF", "#1F3236"),
+    "bg": ("surface_dim", "#1e1e1e", "#1F3236"),
+    "sidebar": ("surface", "#121212", "#142529"),
+    "card": ("secondary_fixed", "#2d2d2d", "#293F43"),
+    "card_hover": ("secondary_fixed_dim", "#383838", "#385155"),
+    "input_bg": ("primary_fixed_dim", "#252525", "#1A2C30"),
+    "border": ("on_primary_fixed_variant", "#333333", "#576F73"),
+    "done_bg": ("on_secondary_fixed_variant", "#1a1a1a", "#1B2C30"),
+    "done_text": ("on_secondary_fixed", "#888888", "#C2CDCE"),
+    "done_tag": ("tertiary_fixed", "#3d3d3d", "#3D5356"),
+    "calendar_header": ("tertiary_fixed_dim", "#332d2d", "#3B4440"),
+    "calendar_border": ("surface_bright", "#3a3a3a", "#637773"),
+    "timer_bg": ("on_tertiary_fixed", "#182334", "#183035"),
+    "timer_border": ("on_tertiary_fixed_variant", "#334155", "#627B7E"),
+    "gap_text": ("tertiary", "#4a7a4a", "#B6D7BC"),
+}
+
+
+def normalize_color_scheme(value: object) -> str:
+    return "petrol_gold" if value == "petrol_gold" else "classic"
+
+
+def color_scheme_roles(value: object) -> dict[str, str]:
+    gold = normalize_color_scheme(value) == "petrol_gold"
+    roles = {role: petrol if gold else classic for role, classic, petrol in _PALETTE.values()}
+    if gold:
+        roles.update(
+            primary=roles["primary_fixed"], on_primary=roles["on_primary_fixed"],
+            secondary=roles["primary_fixed"], on_secondary=roles["on_primary_fixed"],
+            primary_container="#4D422B", on_primary_container="#F7E1AF",
+            secondary_container="#374B4E", on_secondary_container="#E6EFF0",
+            on_surface="#FFFFFF", on_surface_variant="#C2CDCE", outline="#90A3A6",
+            outline_variant=roles["on_primary_fixed_variant"],
+            surface_container_lowest=roles["surface"], surface_container_low="#1A2C30",
+            surface_container=roles["surface_dim"], surface_container_high=roles["secondary_fixed"],
+            surface_container_highest=roles["secondary_fixed_dim"],
+        )
+    return roles
+
+
 COLORS = {
-    "bg": "#1e1e1e",
-    "sidebar": "#121212",
-    "card": "#2d2d2d",
-    "card_hover": "#383838",
-    "accent": "#4a9eff",
-    "input_bg": "#252525",
-    "border": "#333",
+    **{key: role.replace("_", "") for key, (role, _, _) in _PALETTE.items()},
     "danger": "#ff6b6b",
-    "done_bg": "#1a1a1a",
-    "done_text": "#888888",
     "unassigned": "#888888",
-    "done_tag": "#3d3d3d",
     "white": "white",
     "green": "#4caf50",
     "blue": "#2196f3",
     "orange": "#ff9800",
     "gap_bg": "#1a2a1a",
-    "gap_text": "#4a7a4a",
+    "gap_border": "#4a7a4a40",
     # Stats chart colors (orange tones for estimates)
     "estimated_done": "#ef6c00",  # Medium-dark orange for completed estimates
     "estimated_pending": "#ff9800",  # Medium orange for pending estimates
     "grey": "grey",
-    "calendar_header": "#332d2d",
-    "calendar_border": "#3a3a3a",
+    "tracked": "#4a9eff",
 }
 
 BORDER_RADIUS = 10
@@ -248,7 +286,6 @@ PADDING_4XL = 40
 
 
 SIDEBAR_WIDTH = 250
-SIDEBAR_ITEM_PADDING_LEFT = 50
 PROJECT_NAME_MAX_LENGTH = 50
 
 TIME_ENTRY_ROW_HEIGHT = 60

@@ -7,9 +7,12 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from flet import PagePlatform
 
 from i18n import t
-from models.entities import Task
+from api import TrebnicAPI
+from config import DIGEST_NOTIFICATION_ID, PREVIEW_NOTIFICATION_ID
+from models.entities import AppState, Task
 from services.notification_service import (
     FletAndroidNotifications, NotificationBackend, NotificationService, OverdueDigestResult, db,
 )
@@ -32,13 +35,19 @@ def _make_task(due: date, title: str = "Buy milk", task_id: int = 42) -> Task:
     )
 
 
+async def test_unlock_tolerates_unavailable_notification_bridge(svc):
+    replay = AsyncMock(side_effect=[TimeoutError(), RuntimeError(), None])
+    svc._flet_notifications = SimpleNamespace(replay_notifications=replay)
+    for _ in range(3):
+        await svc.replay_pending_actions()
+    assert replay.await_count == 3
+
+
 def test_task_nudge_payload_shape(svc: NotificationService) -> None:
     target = date(2026, 5, 2)
     task = _make_task(due=target, task_id=7)
     payload = svc._task_nudge_payload(task, target)
-    assert len(payload.pop("action_token")) == 32
-    assert payload == {"kind": "task_nudge", "task_id": 7, "target_date": target.isoformat(),
-                       "due_date": target.isoformat(), "data_generation": db.data_generation}
+    assert payload == {"kind": "task_nudge", "task_id": 7, "target_date": "2026-05-02", "due_date": target.isoformat()}
 
 
 def test_task_nudge_actions_shape(svc: NotificationService) -> None:
@@ -107,6 +116,69 @@ def test_next_trigger_time(svc: NotificationService, monkeypatch, hour, offset, 
     target = (now + timedelta(hours=offset)).time()
     trigger = svc._next_trigger_time(target)
     assert trigger == datetime.combine(now.date() + timedelta(days=day_delta), target)
+
+
+@pytest.mark.parametrize("enabled,trigger,expected", [
+    (True, "2026-10-24T21:59", "2026-10-24T21:59"),
+    (True, "2026-10-24T22:00", "2026-10-25T07:00"),
+    (True, "2026-10-25T06:59", "2026-10-25T07:00"),
+    (True, "2026-10-25T07:00", "2026-10-25T07:00"),
+    (False, "2026-10-24T22:00", "2026-10-24T22:00"),
+])
+def test_sleep_hours_use_local_bedtime_and_wake_time(enabled, trigger, expected):
+    zone = ZoneInfo("Europe/Bucharest")
+    state = AppState(quiet_hours_enabled=enabled)
+    original = datetime.fromisoformat(trigger).replace(tzinfo=zone)
+    delivery = NotificationService._allowed_time(original, state)
+    assert delivery.timestamp() == datetime.fromisoformat(expected).replace(tzinfo=zone).timestamp()
+
+
+async def test_rebuild_while_asleep_preserves_deferred_alarms(services, svc, bridge, monkeypatch):
+    now = datetime.combine(date.today(), time(4))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return now
+
+    monkeypatch.setattr("services.notification_service.datetime", Clock)
+    state = services.state
+    svc._get_state = lambda: state
+    state.notifications_enabled = state.evening_preview_enabled = True
+    state.quiet_hours_start, state.quiet_hours_end = time(15), time(8, 45)
+    state.daily_digest_time, state.task_nudge_time = time(5, 45), time(7)
+    state.evening_preview_time, state.overdue_nudge_time = time(22), time(4)
+    api = TrebnicAPI(services)
+    yesterday = now.date() - timedelta(days=1)
+    task = await api.add_task("Late reminder", due_date=yesterday)
+    task.reminder_time = "23:00"
+    await services.task.persist_task(task)
+    await api.add_task("Tomorrow", due_date=now.date() + timedelta(days=1))
+    await api.add_task("Nudge", due_date=now.date())
+    monkeypatch.setattr(db, "get_reading_suggestion", AsyncMock(return_value=(task.id, "Book", now)))
+    await svc.reschedule_digests()
+    alarms = [c.kwargs["arguments"] for c in bridge.call_args_list if c.kwargs["method_name"] == "schedule_notification"]
+    wake = datetime.combine(now.date(), state.quiet_hours_end)
+    assert all(datetime.fromtimestamp(a["scheduled_epoch_ms"] / 1000).time() == wake.time() for a in alarms)
+    kinds = {json.loads(a["payload"]).get("kind") for a in alarms}
+    assert {"inactivity", "task_nudge", "reading", "unassigned_review"} <= kinds
+    due = [a for a in alarms if a["scheduled_epoch_ms"] == int(wake.timestamp() * 1000)]
+    assert {DIGEST_NOTIFICATION_ID, PREVIEW_NOTIFICATION_ID} <= {a["id"] for a in due}
+    preview = next(a for a in due if a["id"] == PREVIEW_NOTIFICATION_ID)
+    assert preview["body"] == t("tasks_due_today").format(count=1)
+    assert sum(a["title"] == task.title and a["schedule_mode"] == "exact_allow_while_idle" for a in due) == 1
+    assert any(json.loads(a["payload"]).get("target_date") == yesterday.isoformat() for a in due)
+
+    deliver = AsyncMock()
+    monkeypatch.setattr(svc, "_deliver_immediate", deliver)
+    await svc._check_and_fire_digests()
+    deliver.assert_not_awaited()
+    now = wake
+    await svc._check_and_fire_digests()
+    assert any(c.args and c.args[0] == task.title for c in deliver.call_args_list)
+    count = deliver.await_count
+    await svc._check_and_fire_digests()
+    assert deliver.await_count == count
 
 
 @pytest.mark.asyncio
@@ -188,7 +260,7 @@ def test_notification_resume_reschedule_only_when_stale(
 def bridge(svc, monkeypatch):
     invoke = AsyncMock(return_value="ok")
     monkeypatch.setattr(FletAndroidNotifications, "_invoke_method", invoke)
-    svc._flet_notifications = FletAndroidNotifications()
+    svc.inject_dependencies(SimpleNamespace(platform=PagePlatform.ANDROID), Mock(), Mock())
     return invoke
 
 
@@ -207,6 +279,7 @@ async def test_auth_initialization_controls_notification_privacy(svc, monkeypatc
         assert svc._is_app_locked()
 
     auth = SimpleNamespace(
+        is_initialized=False,
         initialize=AsyncMock(side_effect=initialize),
         is_encryption_enabled=encrypted, is_unlocked=unlocked,
         needs_unlock=encrypted and not unlocked,
@@ -303,10 +376,9 @@ async def test_foreground_notification_action_updates_task(services, svc, monkey
     queued = []
     view = SimpleNamespace(page=SimpleNamespace(run_task=queued.append), snack=Mock())
     event_bus.subscribe(AppEvent.NOTIFICATION_TAPPED, lambda data: app.TrebnicApp._on_notification_tapped(view, data))
-    payload = svc._task_nudge_payload(task, due)
-    svc._on_notification_tapped(SimpleNamespace(data=json.dumps({"action_id": action_id, "payload": json.dumps(payload)})))
-    dispatch, = queued
-    await dispatch()
+    payload = json.loads(svc._encode_payload(task.id, svc._task_nudge_payload(task, due)))
+    await svc._on_notification_tapped(SimpleNamespace(data=json.dumps({"action_id": action_id, "payload": json.dumps(payload)})))
+    assert not queued
     row = await db.load_task_by_id(task.id)
     assert bool(row["is_done"]) == (action_id == "task_done")
     assert row["due_date"] == (due + timedelta(days=1) if action_id == "task_postpone_1d" else due)
@@ -332,16 +404,18 @@ async def test_disabling_notifications_cancels_the_entire_horizon(svc, bridge, m
         for base in (9000, 9001, 9002, 10000, 10001, 10002, 10099, 20000, 20001, 20002, 20099)
         for day in range(7)
     }
-    assert cancelled == expected
+    assert cancelled == expected | {9004, 9005}
 
 
 @pytest.mark.asyncio
 async def test_digest_and_task_alarms_never_replace_each_other(svc, bridge, monkeypatch, services):
-    state = SimpleNamespace()
+    state = services.state
+    state.notifications_enabled = True
+    state.quiet_hours_start = state.quiet_hours_end = None
     for name in ("daily_digest", "evening_preview", "overdue_nudge", "task_nudge"):
         setattr(state, name + "_time", time(9))
         setattr(state, ("task_nudges" if name == "task_nudge" else name) + "_enabled", True)
-    monkeypatch.setattr(db, "load_tasks_filtered", AsyncMock(return_value=[{"id": 1}]))
+    monkeypatch.setattr(db, "load_tasks_filtered", AsyncMock(return_value=[{"id": 1, "title": "Task"}]))
     for name in ("_build_morning_digest", "_build_evening_preview", "_build_overdue_nudge"):
         monkeypatch.setattr(svc, name, AsyncMock(return_value=("Digest", "Tasks", None)))
     monkeypatch.setattr(svc, "_inactivity_tasks", AsyncMock(return_value=[_make_task(date.today())]))
@@ -349,19 +423,19 @@ async def test_digest_and_task_alarms_never_replace_each_other(svc, bridge, monk
         _make_task(date(2026, 9, 25), task_id=i) for i in range(4)
     ]))
     monkeypatch.setattr(svc, "_is_app_locked", lambda: False)
+    monkeypatch.setattr(db, "get_reading_suggestion", AsyncMock(return_value=(7, "Book", datetime.now())))
     await svc._schedule_android_digests(state)
     calls = bridge.call_args_list
     inactivity_count = sum(
         c.kwargs["arguments"]["id"] >= 3000000 for c in calls
     )
     assert inactivity_count in (6, 7)
-    assert len(calls) == 49 + inactivity_count
+    assert len(calls) == 51 + inactivity_count
     assert all(c.kwargs["method_name"] == "schedule_notification" for c in calls)
-    assert len({c.kwargs["arguments"]["id"] for c in calls}) == 49 + inactivity_count
+    assert len({c.kwargs["arguments"]["id"] for c in calls}) == 51 + inactivity_count
 
 
 async def test_start_notification_tracks_the_original_dataset(services, monkeypatch):
-    from api import TrebnicAPI
     from app import TrebnicApp
     from events import AppEvent, event_bus
     from services.notification_service import notification_service
@@ -376,20 +450,19 @@ async def test_start_notification_tracks_the_original_dataset(services, monkeypa
     monkeypatch.setattr(notification_service, "_is_app_locked", lambda: locked)
 
     def start(data):
-        TrebnicApp._on_notification_tapped(view, {"action_id": "task_start", "task_id": task.id, "payload": data})
+        return TrebnicApp._on_notification_tapped(view, {"action_id": "task_start", "task_id": task.id, "payload": data})
 
-    start(payload)
+    delayed = start(payload)
     await db.import_all([], [{"id": task.id, "title": "Replacement", "due_date": date.today().isoformat()}], [], [], {})
-    await scheduled.pop()()
+    await delayed
     for stale in (payload, {}, {"data_generation": True}):
-        start(stale)
+        await start(stale)
     assert not scheduled and not started
     fresh = {**payload, "data_generation": db.data_generation}
     locked = True
-    start(fresh)
-    await scheduled.pop()()
+    with pytest.raises(RuntimeError, match="unlock"):
+        await start(fresh)
     assert not started
     locked = False
-    start(fresh)
-    await scheduled.pop()()
+    await start(fresh)
     assert started == ["Replacement"]

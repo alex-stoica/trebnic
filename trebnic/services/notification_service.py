@@ -3,15 +3,19 @@ import asyncio
 import json
 import logging
 import threading
-from contextlib import nullcontext
 from uuid import uuid4
+from flet import PagePlatform
 from datetime import date, datetime, timedelta, time
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from functools import partial
+from contextlib import nullcontext
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from config import (
     DIGEST_NOTIFICATION_ID,
     INACTIVITY_NOTIFICATION_ID,
+    UNASSIGNED_REVIEW_NOTIFICATION_ID,
+    READING_NOTIFICATION_ID,
     PREVIEW_NOTIFICATION_ID,
     OVERDUE_NOTIFICATION_ID,
     TASK_NUDGE_NOTIFICATION_ID,
@@ -22,8 +26,9 @@ from config import (
     PermissionResult,
 )
 from database import db, DatabaseError
+from database.helpers import ALARM_GENERATION_SETTING
 from events import event_bus, AppEvent, Subscription
-from i18n import t
+from i18n import format_count, format_date, t
 from models.entities import Task
 from registry import registry, Services
 
@@ -59,19 +64,17 @@ try:
 except ImportError:
     logger.info("flet_android_notifications not available")
 
-if not FLET_EXTENSION_AVAILABLE:
-    try:
-        from plyer import notification as plyer_notification
-        PLYER_AVAILABLE = True
-        logger.info("plyer available for desktop")
-    except ImportError:
-        logger.info("plyer not available")
+try:
+    from plyer import notification as plyer_notification
+    PLYER_AVAILABLE = True
+except ImportError:
+    logger.info("plyer not available")
 
 
-def _detect_notification_backend() -> NotificationBackend:
-    if FLET_EXTENSION_AVAILABLE:
+def _detect_notification_backend(platform: PagePlatform) -> NotificationBackend:
+    if platform in {PagePlatform.ANDROID, PagePlatform.ANDROID_TV} and FLET_EXTENSION_AVAILABLE:
         return NotificationBackend.FLET_EXTENSION
-    if PLYER_AVAILABLE:
+    if platform in {PagePlatform.WINDOWS, PagePlatform.MACOS, PagePlatform.LINUX} and PLYER_AVAILABLE:
         return NotificationBackend.PLYER
     return NotificationBackend.NONE
 
@@ -94,18 +97,17 @@ class NotificationService:
         if self._initialized:
             return
 
-        self._backend = _detect_notification_backend()
-        logger.warning(f"[NOTIF] Backend detected: {self._backend.value}")
+        self._backend = NotificationBackend.NONE
 
         self._page = None
         self._schedule_async: Optional[Callable[..., asyncio.Task]] = None
         self._get_state: Optional[Callable[[], Any]] = None
         self._lock_state_provider: Optional[Callable[[], bool]] = None
 
-        self._headless_actions = False
-        self._action_server = None
         self._flet_notifications = None
         self._running = False
+        self._action_server = None
+        self._headless_actions = False
         self._stop_event: asyncio.Event = asyncio.Event()
         self._subscriptions: List[Subscription] = []
         self._reschedule_task: Optional[Any] = None
@@ -126,7 +128,9 @@ class NotificationService:
         self._schedule_async = async_scheduler
         self._get_state = get_state
 
-        if self._backend == NotificationBackend.FLET_EXTENSION and FLET_EXTENSION_AVAILABLE:
+        self._backend = _detect_notification_backend(page.platform)
+        self._flet_notifications = None
+        if self._backend == NotificationBackend.FLET_EXTENSION:
             self._flet_notifications = FletAndroidNotifications(on_notification_tap=self._on_notification_tapped)
             logger.warning(f"[NOTIF] FletAndroidNotifications created: {self._flet_notifications is not None}")
 
@@ -174,7 +178,7 @@ class NotificationService:
         self._subscribe_to_events()
 
         # Desktop needs a polling loop; Android uses AlarmManager
-        if self._backend != NotificationBackend.FLET_EXTENSION:
+        if self._backend == NotificationBackend.PLYER:
             self._schedule_async(self._scheduler_loop)
 
         # Schedule digest alarms on startup
@@ -182,11 +186,11 @@ class NotificationService:
         logger.info("Notification scheduler started")
 
     def stop_scheduler(self) -> None:
-        if self._action_server:
+        self._running = False
+        self._headless_actions = False
+        if self._action_server is not None:
             self._action_server.close()
             self._action_server = None
-        self._headless_actions = False
-        self._running = False
         self._stop_event.set()
         self._reschedule_dirty = False
         self._reschedule_worker_active = False
@@ -209,6 +213,7 @@ class NotificationService:
             AppEvent.TASK_CREATED, AppEvent.TASK_UPDATED, AppEvent.TASK_COMPLETED,
             AppEvent.TASK_UNCOMPLETED, AppEvent.TASK_DELETED, AppEvent.TASK_POSTPONED,
             AppEvent.TASK_DUPLICATED, AppEvent.TASK_RENAMED,
+            AppEvent.PROJECT_DELETED, AppEvent.PROJECT_UPDATED,
             AppEvent.DATA_RESET, AppEvent.LANGUAGE_CHANGED,
             AppEvent.TIMER_STARTED, AppEvent.TIMER_STOPPED,
         ):
@@ -346,34 +351,186 @@ class NotificationService:
             return
 
         now = datetime.now()
-        today_str = date.today().isoformat()
+        if self._allowed_time(now, state) != now:
+            return
+        today_str = now.date().isoformat()
+
+        def delivery_time(target: time) -> time:
+            return self._allowed_time(datetime.combine(now.date(), target), state).time()
 
         # Morning digest
         if state.daily_digest_enabled:
             await self._fire_digest_if_due(
-                "daily_digest", state.daily_digest_time, today_str, now,
+                "daily_digest", delivery_time(state.daily_digest_time), today_str, now,
                 self._build_morning_digest,
             )
 
         # Evening preview
         if state.evening_preview_enabled:
             await self._fire_digest_if_due(
-                "evening_preview", state.evening_preview_time, today_str, now,
-                self._build_evening_preview,
+                "evening_preview", delivery_time(state.evening_preview_time), today_str, now,
+                partial(self._build_evening_preview, state=state),
             )
 
         # Overdue nudge
         if state.overdue_nudge_enabled:
             await self._fire_digest_if_due(
-                "overdue_nudge", state.overdue_nudge_time, today_str, now,
+                "overdue_nudge", delivery_time(state.overdue_nudge_time), today_str, now,
                 self._build_overdue_nudge,
             )
 
         # Actionable per-task nudges
         if state.task_nudges_enabled:
-            await self._fire_task_nudges_if_due(state.task_nudge_time, today_str, now)
-        await self._fire_custom_reminders(now)
+            await self._fire_task_nudges_if_due(delivery_time(state.task_nudge_time), today_str, now)
+        await self._fire_custom_reminders(now, state)
         await self._fire_inactivity_reminder(state, now)
+        await self._fire_unassigned_review(state, now)
+        await self._reading_reminder(state, now, schedule=False)
+
+    @staticmethod
+    def _allowed_time(trigger: datetime, state: Any) -> datetime:
+        if state is None or not state.quiet_hours_enabled:
+            return trigger
+        start, end = state.quiet_hours_start, state.quiet_hours_end
+        if start is None or end is None:
+            return trigger
+        current = trigger.time()
+        quiet = (current >= start or current < end) if start > end else start <= current < end
+        if quiet:
+            day = trigger.date() + timedelta(days=int(start > end and current >= start))
+            return datetime.combine(day, end, tzinfo=trigger.tzinfo)
+        return trigger
+
+    def _reminder_slots(
+        self, today: date, days: int, state: Any, trigger_for: Callable[[date], Optional[datetime]],
+    ) -> Iterator[tuple[date, datetime]]:
+        # Yesterday's reminder can still be waiting for this morning.
+        for offset in range(-1, days):
+            target = today + timedelta(days=offset)
+            trigger = trigger_for(target)
+            if trigger is not None:
+                delivery = self._allowed_time(trigger, state)
+                if delivery.date() >= today:
+                    yield target, delivery
+
+    @staticmethod
+    def _review_after(now: datetime, days: int) -> datetime:
+        earliest = now + timedelta(days=days)
+        trigger = datetime.combine(earliest.date(), time(18))
+        if trigger < earliest:
+            trigger += timedelta(days=1)
+        return trigger
+
+    async def _review_slot(self, now: datetime, state: Any, *, skip_missed: bool) -> datetime:
+        raw = await db.get_setting("unassigned_review_at", "")
+        try:
+            trigger = datetime.fromisoformat(raw)
+            if trigger.tzinfo is not None:
+                trigger = trigger.astimezone().replace(tzinfo=None)
+        except (TypeError, ValueError):
+            trigger = self._review_after(now, 7)
+        delivery = self._allowed_time(trigger, state)
+        if delivery <= now and (skip_missed or now - delivery > timedelta(hours=1)):
+            trigger += ((now - delivery) // timedelta(days=14) + 1) * timedelta(days=14)
+            delivery = self._allowed_time(trigger, state)
+        if trigger.isoformat() != raw:
+            await db.set_setting("unassigned_review_at", trigger.isoformat())
+        return delivery
+
+    async def _unassigned_review_content(self) -> Optional[Dict[str, Any]]:
+        rows = await db.load_tasks_filtered(is_done=False, unassigned_only=True)
+        if not rows:
+            return None
+        locked = self._is_app_locked()
+        body = t("unlock_to_see_details") if locked else (
+            t("unassigned_review_body").format(count=format_count(len(rows), "task_unit", "tasks")) + "\n"
+            + "\n".join(row["title"][:100] for row in rows[:3])
+        )
+        return {
+            "title": "Trebnic" if locked else t("unassigned_review_title"),
+            "body": body,
+            "payload": {"kind": "unassigned_review"},
+            "actions": [{"id": "open_unassigned", "title": t("notif_action_open"),
+                         "shows_user_interface": True, "cancel_notification": True}],
+            "channel_id": "trebnic_organization", "channel_name": t("notification_organization_channel"),
+            "channel_description": t("notification_organization_desc"),
+            "group_key": "trebnic_organization", "visibility": "private", "category": "reminder",
+        }
+
+    async def _schedule_unassigned_review(self, state: Any) -> None:
+        if not state.notifications_enabled:
+            return
+        content = await self._unassigned_review_content()
+        if content is None:
+            return
+        trigger = await self._review_slot(datetime.now(), state, skip_missed=True)
+        await self._schedule_extension_notification(
+            notification_id=UNASSIGNED_REVIEW_NOTIFICATION_ID, scheduled_time=trigger,
+            task_id=None, **content,
+        )
+
+    async def _fire_unassigned_review(self, state: Any, now: datetime) -> None:
+        if not state.notifications_enabled or self._allowed_time(now, state) != now:
+            return
+        content = await self._unassigned_review_content()
+        if content is None:
+            return
+        trigger = await self._review_slot(now, state, skip_missed=False)
+        if now < trigger:
+            return
+        await db.set_setting("unassigned_review_at", self._review_after(now, 14).isoformat())
+        await self._deliver_immediate(notification_id=UNASSIGNED_REVIEW_NOTIFICATION_ID, **content)
+
+    async def _reading_reminder(self, state, now: datetime, *, schedule: bool) -> None:
+        if not state.notifications_enabled or not state.reading_suggestions_enabled:
+            return
+        book = await db.get_reading_suggestion()
+        if book is None:
+            return
+        task_id, title, last_activity = book
+        trigger = self._review_after(last_activity, 7)
+        saved = await db.get_setting("reading_suggestion_at")
+        if saved:
+            trigger = max(trigger, datetime.fromisoformat(saved))
+        delivery = self._allowed_time(trigger, state)
+        if schedule and delivery <= now:
+            trigger += ((now - delivery) // timedelta(days=7) + 1) * timedelta(days=7)
+            delivery = self._allowed_time(trigger, state)
+        if not schedule and (now < delivery or self._allowed_time(now, state) != now):
+            return
+        locked = self._is_app_locked()
+        content = dict(
+            task_id=task_id, notification_id=READING_NOTIFICATION_ID,
+            title="Trebnic" if locked else t("reading_mode"),
+            body=t("unlock_to_see_details") if locked else t("reading_invitation").format(book=title),
+            actions=[{"id": key, "title": t(key), "shows_user_interface": True, "cancel_notification": True}
+                     for key in ("reading_start", "reading_later", "reading_stop")],
+            payload={"kind": "reading"}, channel_id="trebnic_reading", channel_name=t("notification_reading_channel"),
+            channel_description=t("reading_suggestions"), group_key="trebnic_reading", visibility="private",
+        )
+        if schedule:
+            if await self._schedule_extension_notification(scheduled_time=delivery, **content):
+                await db.set_setting("reading_suggestion_at", trigger.isoformat())
+        else:
+            await db.set_setting("reading_suggestion_at", self._review_after(now, 7).isoformat())
+            await self._deliver_immediate(**content)
+
+    async def change_reading_suggestions(self, state, action_id: str, token: str | None = None) -> None:
+        from database.helpers import claim_notification
+
+        if action_id == "reading_later":
+            key, value = "reading_suggestion_at", self._review_after(datetime.now(), 14).isoformat()
+        elif action_id == "reading_stop":
+            key, value = "reading_suggestions_enabled", False
+        else:
+            return
+        async with db._transaction() as conn:
+            if token and not await claim_notification(conn, token):
+                return
+            await conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)", (key, json.dumps(value)))
+        if action_id == "reading_stop":
+            state.reading_suggestions_enabled = False
+        self.request_reschedule("reading_suggestions", urgent=True)
 
     @staticmethod
     def _inactivity_trigger(state: Any, target: date) -> Optional[datetime]:
@@ -401,31 +558,34 @@ class NotificationService:
             )
         ]
 
-    def _inactivity_content(self, task: Task, target: date) -> Dict[str, Any]:
+    def _inactivity_content(self, task: Task, target: date, delivery: date) -> Dict[str, Any]:
         locked = self._is_app_locked()
+        body = t("inactivity_reminder") if delivery == target else self._task_nudge_text(task, delivery)[1]
         return {
             "title": t("task_reminder") if locked else task.title,
-            "body": t("unlock_to_see_details") if locked else t("inactivity_reminder"),
+            "body": t("unlock_to_see_details") if locked else body,
             "task_id": task.id,
             "actions": None if locked else self._inactivity_actions(),
-            "payload": {"kind": "inactivity", "target_date": target.isoformat(), **self._action_fields(task)},
+            "payload": {"kind": "inactivity", "target_date": target.isoformat(),
+                        "due_date": task.due_date.isoformat() if task.due_date else None},
             "group_key": "trebnic_inactivity", "visibility": "private", "category": "reminder",
         }
 
     async def _fire_inactivity_reminder(self, state: Any, now: datetime) -> None:
-        trigger = self._inactivity_trigger(state, now.date())
-        if trigger is None or now < trigger or self._is_in_quiet_hours():
+        if self._allowed_time(now, state) != now:
             return
         key = "last_inactivity_reminder_date"
-        today = now.date().isoformat()
-        if await db.get_setting(key, "") == today:
-            return
-        for task in await self._inactivity_tasks(now.date()):
-            await self._deliver_immediate(
-                **self._inactivity_content(task, now.date()),
-                notification_id=INACTIVITY_NOTIFICATION_ID + task.id,
-            )
-        await db.set_setting(key, today)
+        for target, delivery in self._reminder_slots(
+            now.date(), 1, state, lambda day: self._inactivity_trigger(state, day)
+        ):
+            if delivery > now or await db.get_setting(key, "") == target.isoformat():
+                continue
+            for task in await self._inactivity_tasks(target):
+                await self._deliver_immediate(
+                    **self._inactivity_content(task, target, delivery.date()),
+                    notification_id=INACTIVITY_NOTIFICATION_ID + task.id,
+                )
+            await db.set_setting(key, target.isoformat())
 
     async def _cancel_inactivity_reminders(self) -> None:
         if self._backend != NotificationBackend.FLET_EXTENSION:
@@ -437,19 +597,19 @@ class NotificationService:
     async def _schedule_inactivity_reminders(self, state: Any) -> None:
         now = datetime.now()
         planned = []
-        for offset in range(NOTIFICATION_HORIZON_DAYS):
-            target = now.date() + timedelta(days=offset)
-            trigger = self._inactivity_trigger(state, target)
-            if trigger is None or trigger <= now:
+        for target, delivery in self._reminder_slots(
+            now.date(), NOTIFICATION_HORIZON_DAYS, state, lambda day: self._inactivity_trigger(state, day)
+        ):
+            if delivery <= now:
                 continue
             for task in await self._inactivity_tasks(target):
-                planned.append((task, trigger))
+                planned.append((task, target, delivery))
         ids = [INACTIVITY_NOTIFICATION_ID + i for i in range(len(planned))]
         await db.set_setting("inactivity_alarm_ids", ids)
-        for nid, (task, trigger) in zip(ids, planned):
+        for nid, (task, target, delivery) in zip(ids, planned):
             await self._schedule_extension_notification(
-                notification_id=nid, scheduled_time=trigger,
-                **self._inactivity_content(task, trigger.date()),
+                notification_id=nid, scheduled_time=delivery,
+                **self._inactivity_content(task, target, delivery.date()),
             )
 
     @staticmethod
@@ -477,16 +637,16 @@ class NotificationService:
         rows = await db.load_tasks_filtered(is_done=False)
         return [Task.from_dict(row) for row in rows if row.get("reminder_time")]
 
-    async def _fire_custom_reminders(self, now: datetime) -> None:
-        if self._is_in_quiet_hours():
+    async def _fire_custom_reminders(self, now: datetime, state=None) -> None:
+        if self._allowed_time(now, state) != now:
             return
         ready = []
         for task in await self._custom_reminder_tasks():
-            trigger = self._custom_reminder_trigger(task, now.date())
-            key = f"last_custom_reminder_{task.id}"
-            if trigger is None or trigger > now or await db.get_setting(key, "") == now.date().isoformat():
-                continue
-            ready.append((task, trigger))
+            for _, delivery in self._reminder_slots(
+                now.date(), 1, state, lambda day: self._custom_reminder_trigger(task, day)
+            ):
+                if delivery <= now and await db.get_setting(f"last_custom_reminder_{task.id}", "") != now.date().isoformat():
+                    ready.append((task, delivery))
         for group in self._group_custom_reminders(ready):
             task = group[0][0]
             title, body = self._custom_reminder_text(group, now.date())
@@ -517,16 +677,16 @@ class NotificationService:
             await self._cancel_extension_notification(nid)
         await db.set_setting("custom_reminder_alarm_ids", [])
 
-    async def _schedule_custom_reminders(self) -> None:
+    async def _schedule_custom_reminders(self, state=None) -> None:
         now = datetime.now()
         planned = []
         for task in await self._custom_reminder_tasks():
             horizon = NOTIFICATION_HORIZON_DAYS if task.due_date else 35
-            for offset in range(horizon + 1):
-                target = now.date() + timedelta(days=offset)
-                trigger = self._custom_reminder_trigger(task, target)
-                if trigger is not None and trigger > now:
-                    planned.append((task, trigger))
+            for _, delivery in self._reminder_slots(
+                now.date(), horizon + 1, state, lambda day: self._custom_reminder_trigger(task, day)
+            ):
+                if delivery > now:
+                    planned.append((task, delivery))
         grouped = self._group_custom_reminders(planned)
         planned = [(2000000 + group[0][0].id * 64 + (group[0][1].date() - now.date()).days, group)
                    for group in grouped]
@@ -558,10 +718,7 @@ class NotificationService:
         if last_fired == today_str:
             return
 
-        if self._is_in_quiet_hours():
-            return
-
-        result = await builder()
+        result = await builder(target_date=now.date())
         if result is None:
             # No tasks to report — mark as fired so we don't check again today
             await db.set_setting(setting_key, today_str)
@@ -582,10 +739,7 @@ class NotificationService:
         if last_fired == today_str:
             return
 
-        if self._is_in_quiet_hours():
-            return
-
-        target = date.today()
+        target = now.date()
         candidates = await self._load_task_nudge_candidates(target)
         if not candidates:
             await db.set_setting(setting_key, today_str)
@@ -608,7 +762,7 @@ class NotificationService:
         except DatabaseError:
             return None
         if not rows:
-            return None
+            return "Trebnic", t("no_tasks_today_reminder"), None
 
         due_tasks = [Task.from_dict(r) for r in rows]
         title = "Trebnic"
@@ -616,12 +770,16 @@ class NotificationService:
         style = self._build_inbox_style(due_tasks)
         return title, body, style
 
-    async def _build_evening_preview(self, target_date: Optional[date] = None) -> Optional[tuple]:
-        """Build evening preview: tasks due the day after target_date."""
+    async def _build_evening_preview(self, target_date: Optional[date] = None, *, state=None) -> Optional[tuple]:
+        """Preview the upcoming day's tasks."""
         target = target_date if target_date is not None else date.today()
-        tomorrow = target + timedelta(days=1)
+        due_day = target + timedelta(days=1)
+        if state is not None:
+            evening = datetime.combine(target, state.evening_preview_time)
+            if self._allowed_time(evening, state).date() > target:
+                due_day = target
         try:
-            rows = await db.load_tasks_filtered(is_done=False, due_date_eq=tomorrow)
+            rows = await db.load_tasks_filtered(is_done=False, due_date_eq=due_day)
         except DatabaseError:
             return None
         if not rows:
@@ -629,7 +787,7 @@ class NotificationService:
 
         due_tasks = [Task.from_dict(r) for r in rows]
         title = "Trebnic"
-        body = t("tasks_due_tomorrow").replace("{count}", str(len(due_tasks)))
+        body = t("tasks_due_today" if due_day == target else "tasks_due_tomorrow").format(count=len(due_tasks))
         style = self._build_inbox_style(due_tasks)
         return title, body, style
 
@@ -680,22 +838,11 @@ class NotificationService:
         tasks.sort(key=lambda task: (task.due_date or date.max, task.sort_order, task.id or 0))
         return tasks[:limit] if limit is not None else tasks
 
-    @staticmethod
-    def _encode_payload(task_id, payload):
-        data = {"task_id": task_id, **(payload or {})}
-        if task_id is not None:
-            data.setdefault("data_generation", db.data_generation)
-        return json.dumps(data)
-
-    def _action_fields(self, task):
-        return {"due_date": task.due_date.isoformat() if task.due_date else None,
-                "data_generation": db.data_generation, "action_token": uuid4().hex}
-
     def _task_nudge_payload(self, task: Task, target_date: date) -> Dict[str, Any]:
         return {
             "kind": "task_nudge",
             "task_id": task.id,
-            **self._action_fields(task),
+            "due_date": task.due_date.isoformat() if task.due_date else None,
             "target_date": target_date.isoformat(),
         }
 
@@ -732,9 +879,9 @@ class NotificationService:
 
         title = task.title
         if task.due_date and task.due_date < target_date:
-            body = t("task_nudge_overdue_body").replace("{date}", task.due_date.strftime("%b %d"))
+            body = t("task_nudge_overdue_body").replace("{date}", format_date(task.due_date, "%b %d"))
         elif task.due_date and task.due_date > target_date:
-            body = t("task_reminder_before_due").format(date=task.due_date.strftime("%d.%m"))
+            body = t("task_reminder_before_due").format(date=format_date(task.due_date, "%d.%m"))
         else:
             body = t("task_nudge_due_today_body")
         return title, body
@@ -761,7 +908,7 @@ class NotificationService:
                 style=style,
                 notification_id=TASK_NUDGE_SUMMARY_NOTIFICATION_ID,
                 channel_id="trebnic_task_nudges",
-                channel_name="Task nudges",
+                channel_name=t("task_nudges"), channel_description=t("task_nudges_desc"),
                 group_key="trebnic_task_nudges",
                 visibility="private",
                 category="reminder",
@@ -779,7 +926,7 @@ class NotificationService:
                 actions=self._task_nudge_actions(),
                 notification_id=TASK_NUDGE_NOTIFICATION_ID + slot,
                 channel_id="trebnic_task_nudges",
-                channel_name="Task nudges",
+                channel_name=t("task_nudges"), channel_description=t("task_nudges_desc"),
                 group_key="trebnic_task_nudges",
                 visibility="private",
                 category="reminder",
@@ -795,7 +942,7 @@ class NotificationService:
                 style=style,
                 notification_id=TASK_NUDGE_SUMMARY_NOTIFICATION_ID,
                 channel_id="trebnic_task_nudges",
-                channel_name="Task nudges",
+                channel_name=t("task_nudges"), channel_description=t("task_nudges_desc"),
                 group_key="trebnic_task_nudges",
                 set_as_group_summary=True,
                 group_alert_behavior="summary",
@@ -834,6 +981,14 @@ class NotificationService:
     async def _schedule_all_digests(self) -> None:
         """Clear legacy/current alarms; rebuild only when enabled."""
         if self._backend == NotificationBackend.FLET_EXTENSION:
+            if (self._flet_notifications is not None and db.data_generation
+                    and await db.get_setting(ALARM_GENERATION_SETTING) != db.data_generation):
+                try:
+                    await self._flet_notifications.cancel_all()
+                except NotificationError as e:
+                    logger.warning("Could not clear previous notifications: %s", e)
+                else:
+                    await db.set_setting(ALARM_GENERATION_SETTING, db.data_generation)
             for base_nid in _LEGACY_TASK_NUDGE_IDS:
                 for offset in range(NOTIFICATION_HORIZON_DAYS):
                     await self._cancel_extension_notification(base_nid + offset * NOTIFICATION_HORIZON_STRIDE)
@@ -841,6 +996,9 @@ class NotificationService:
         await self._cancel_all_task_nudge_alarms()
         await self._cancel_custom_reminders()
         await self._cancel_inactivity_reminders()
+        if self._backend == NotificationBackend.FLET_EXTENSION:
+            await self._cancel_extension_notification(UNASSIGNED_REVIEW_NOTIFICATION_ID)
+            await self._cancel_extension_notification(READING_NOTIFICATION_ID)
 
         if not self._is_notifications_enabled():
             return
@@ -862,13 +1020,6 @@ class NotificationService:
         for *that* trigger date. Mutation events refill the horizon; users who
         leave the app closed past 7 days simply stop getting reminders.
         """
-        try:
-            has_pending_rows = await db.load_tasks_filtered(is_done=False, limit=1)
-        except DatabaseError:
-            has_pending_rows = []
-        if not has_pending_rows:
-            return
-
         digest_actions = [{"id": "open_tasks", "title": t("notif_action_open")}]
 
         async def schedule_horizon(
@@ -876,14 +1027,13 @@ class NotificationService:
         ) -> None:
             if not enabled:
                 return
-            first_trigger = self._next_trigger_time(target_time)
+            first_trigger = self._next_trigger_time(target_time, state)
             for offset in range(NOTIFICATION_HORIZON_DAYS):
                 trigger = first_trigger + timedelta(days=offset)
                 built = await builder(target_date=trigger.date())
-                if built is not None:
-                    title, body, style = built
-                else:
-                    title, body, style = "Trebnic", t("digest_check_app"), None
+                if built is None:
+                    continue
+                title, body, style = built
                 nid = base_nid + offset * NOTIFICATION_HORIZON_STRIDE
                 await self._schedule_extension_notification(
                     nid, title, body, trigger, None,
@@ -897,22 +1047,24 @@ class NotificationService:
         )
         await schedule_horizon(
             PREVIEW_NOTIFICATION_ID, state.evening_preview_enabled,
-            state.evening_preview_time, self._build_evening_preview,
+            state.evening_preview_time, partial(self._build_evening_preview, state=state),
         )
         await schedule_horizon(
             OVERDUE_NOTIFICATION_ID, state.overdue_nudge_enabled,
             state.overdue_nudge_time, self._build_overdue_nudge,
         )
         await self._schedule_android_task_nudges(state)
-        await self._schedule_custom_reminders()
+        await self._schedule_custom_reminders(state)
         await self._schedule_inactivity_reminders(state)
+        await self._schedule_unassigned_review(state)
+        await self._reading_reminder(state, datetime.now(), schedule=True)
 
     async def _schedule_android_task_nudges(self, state: Any) -> None:
         """Schedule actionable per-task nudges across the Android horizon."""
         if not state.task_nudges_enabled:
             return
 
-        first_trigger = self._next_trigger_time(state.task_nudge_time)
+        first_trigger = self._next_trigger_time(state.task_nudge_time, state)
         for offset in range(NOTIFICATION_HORIZON_DAYS):
             trigger = first_trigger + timedelta(days=offset)
             target = trigger.date()
@@ -932,8 +1084,7 @@ class NotificationService:
                     style=style,
                     payload={"kind": "task_nudge_summary", "target_date": target.isoformat()},
                     channel_id="trebnic_task_nudges",
-                    channel_name="Task nudges",
-                    channel_description="Actionable task nudges from Trebnic",
+                    channel_name=t("task_nudges"), channel_description=t("task_nudges_desc"),
                     group_key="trebnic_task_nudges",
                     visibility="private",
                     category="reminder",
@@ -956,8 +1107,7 @@ class NotificationService:
                     style=BigTextStyle(big_text=body) if FLET_EXTENSION_AVAILABLE else None,
                     payload=self._task_nudge_payload(task, target),
                     channel_id="trebnic_task_nudges",
-                    channel_name="Task nudges",
-                    channel_description="Actionable task nudges from Trebnic",
+                    channel_name=t("task_nudges"), channel_description=t("task_nudges_desc"),
                     group_key="trebnic_task_nudges",
                     group_alert_behavior=group_alert_behavior,
                     visibility="private",
@@ -976,8 +1126,7 @@ class NotificationService:
                     style=style,
                     payload={"kind": "task_nudge_summary", "target_date": target.isoformat()},
                     channel_id="trebnic_task_nudges",
-                    channel_name="Task nudges",
-                    channel_description="Actionable task nudges from Trebnic",
+                    channel_name=t("task_nudges"), channel_description=t("task_nudges_desc"),
                     group_key="trebnic_task_nudges",
                     set_as_group_summary=True,
                     group_alert_behavior="summary",
@@ -985,10 +1134,11 @@ class NotificationService:
                     category="reminder",
                 )
 
-    def _next_trigger_time(self, target: time) -> datetime:
+    def _next_trigger_time(self, target: time, state=None) -> datetime:
         """Compute next datetime for a given time-of-day (today or tomorrow)."""
         now = datetime.now()
-        candidate = datetime.combine(now.date(), target)
+        allowed = self._allowed_time(datetime.combine(now.date(), target), state)
+        candidate = datetime.combine(now.date(), allowed.time())
         if candidate <= now:
             candidate += timedelta(days=1)
         return candidate
@@ -1057,8 +1207,8 @@ class NotificationService:
         payload: Optional[Dict[str, Any]] = None,
         notification_id: Optional[int] = None,
         channel_id: str = "trebnic_reminders",
-        channel_name: str = "Task reminders",
-        channel_description: str = "Task reminders from Trebnic",
+        channel_name: Optional[str] = None,
+        channel_description: Optional[str] = None,
         group_key: str = "trebnic_tasks",
         set_as_group_summary: bool = False,
         group_alert_behavior: str = "all",
@@ -1119,8 +1269,8 @@ class NotificationService:
         style: Optional[Any] = None,
         payload: Optional[Dict[str, Any]] = None,
         channel_id: str = "trebnic_reminders",
-        channel_name: str = "Task reminders",
-        channel_description: str = "Task reminders from Trebnic",
+        channel_name: Optional[str] = None,
+        channel_description: Optional[str] = None,
         importance: str = "high",
         notification_id: Optional[int] = None,
         group_key: str = "trebnic_tasks",
@@ -1143,8 +1293,8 @@ class NotificationService:
                 "body": body,
                 "payload": payload_str,
                 "channel_id": channel_id,
-                "channel_name": channel_name,
-                "channel_description": channel_description,
+                "channel_name": channel_name or t("notification_reminders_channel"),
+                "channel_description": channel_description or t("notification_reminders_desc"),
                 "importance": importance,
                 "group_key": group_key,
                 "set_as_group_summary": set_as_group_summary,
@@ -1181,8 +1331,8 @@ class NotificationService:
         style: Optional[Any] = None,
         payload: Optional[Dict[str, Any]] = None,
         channel_id: str = "trebnic_reminders",
-        channel_name: str = "Task reminders",
-        channel_description: str = "Task reminders from Trebnic",
+        channel_name: Optional[str] = None,
+        channel_description: Optional[str] = None,
         group_key: str = "trebnic_tasks",
         set_as_group_summary: bool = False,
         group_alert_behavior: str = "all",
@@ -1203,8 +1353,8 @@ class NotificationService:
                 "scheduled_time": scheduled_time,
                 "payload": payload_str,
                 "channel_id": channel_id,
-                "channel_name": channel_name,
-                "channel_description": channel_description,
+                "channel_name": channel_name or t("notification_reminders_channel"),
+                "channel_description": channel_description or t("notification_reminders_desc"),
                 "schedule_mode": schedule_mode,
                 "group_key": group_key,
                 "set_as_group_summary": set_as_group_summary,
@@ -1265,8 +1415,17 @@ class NotificationService:
             logger.error(f"Error showing plyer notification: {e}")
             return False
 
-    async def handle_task_notification_action(self, action_id: str, task_id: Optional[int], payload=None) -> str:
-        """Apply a notification action once."""
+    @staticmethod
+    def _encode_payload(task_id, payload) -> str:
+        data = {"task_id": task_id, **(payload or {})}
+        if task_id is not None:
+            data["data_generation"] = db.data_generation
+            if data.get("kind") == "reading" or ("due_date" in data and data.get("kind") in ("task_nudge", "inactivity")):
+                data["action_token"] = uuid4().hex
+        return json.dumps(data)
+
+    async def handle_task_notification_action(self, action_id: str, task_id: Optional[int], generation: int, payload=None) -> str:
+        """Apply actions to their original dataset."""
         from database.helpers import LockedDataWriteError
         from services.notification_actions import ACTIONS, apply_task_action
 
@@ -1276,34 +1435,35 @@ class NotificationService:
             return "missing"
         if self._is_app_locked():
             return "locked"
-        if not isinstance(payload, dict) or payload.get("task_id") != task_id:
-            return "noop"
-        try:
-            result = await apply_task_action(action_id, payload, live=True, foreground=True)
-        except LockedDataWriteError:
-            if not self._is_app_locked():
-                raise
-            return "locked"
+        if not isinstance(payload, dict) or payload.get("task_id") != task_id or payload.get("data_generation") != generation:
+            result = "noop"
+        else:
+            try:
+                result = await apply_task_action(action_id, payload, live=True, foreground=True)
+            except LockedDataWriteError:
+                if not self._is_app_locked():
+                    raise
+                return "locked"
         if result != "locked":
             self.request_reschedule("notification_action", urgent=True)
         return result
 
-    def _on_notification_tapped(self, e: Any) -> None:
-        try:
-            data_str = e.data if hasattr(e, "data") else ""
-            outer = json.loads(data_str) if data_str else {}
-            payload_str = outer.get("payload", "")
-            payload = json.loads(payload_str) if payload_str else {}
-            task_id = payload.get("task_id")
-            action_id = outer.get("action_id")
+    async def _on_notification_tapped(self, e: Any) -> None:
+        outer = json.loads(e.data)
+        payload = json.loads(outer.get("payload") or "{}")
+        await event_bus.deliver(AppEvent.NOTIFICATION_TAPPED, {
+            "event_id": outer.get("event_id"),
+            "task_id": payload.get("task_id"),
+            "payload": payload,
+            "action_id": outer.get("action_id"),
+        })
 
-            event_bus.emit(AppEvent.NOTIFICATION_TAPPED, {
-                "task_id": task_id,
-                "payload": payload,
-                "action_id": action_id,
-            })
-        except (OSError, RuntimeError, ValueError) as ex:
-            logger.error(f"Error handling notification tap: {ex}")
+    async def replay_pending_actions(self) -> None:
+        if self._flet_notifications is not None:
+            try:
+                await self._flet_notifications.replay_notifications()
+            except (NotificationError, OSError, RuntimeError) as error:
+                logger.warning("Notification replay deferred (%s)", type(error).__name__)
 
     # ── Cleanup ───────────────────────────────────────────────────────
 
@@ -1321,16 +1481,8 @@ class NotificationService:
 
     def _is_in_quiet_hours(self) -> bool:
         state = self._get_state() if self._get_state else None
-        if state is None:
-            return False
-        quiet_start = state.quiet_hours_start
-        quiet_end = state.quiet_hours_end
-        if quiet_start is None or quiet_end is None:
-            return False
-        now = datetime.now().time()
-        if quiet_start > quiet_end:
-            return now >= quiet_start or now <= quiet_end
-        return quiet_start <= now <= quiet_end
+        now = datetime.now()
+        return self._allowed_time(now, state) != now
 
     @property
     def backend(self) -> NotificationBackend:

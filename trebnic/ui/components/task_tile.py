@@ -81,13 +81,14 @@ class TaskTile:
                 color=COLORS["danger"], as_popup=True))
         items.append(create_option_item(ft.Icons.EDIT_OUTLINED, t("task_details"),
             lambda e: event_bus.emit(AppEvent.TASK_DETAILS_REQUESTED, self.task), as_popup=True))
-        items.extend([
-            create_option_item(
+        if self.task.due_date is not None or not self.task.reading_since:
+            items.append(create_option_item(
                 ft.Icons.NEXT_PLAN_OUTLINED,
                 t("postpone_by_1_day"),
                 lambda e: event_bus.emit(AppEvent.TASK_POSTPONE_REQUESTED, self.task),
                 as_popup=True,
-            ),
+            ))
+        items.extend([
             create_option_item(
                 ft.Icons.CONTENT_COPY_OUTLINED,
                 t("duplicate_task"),
@@ -134,7 +135,7 @@ class TaskTile:
                         weight="bold",
                         color=title_color or COLORS["done_text"],
                         style=title_style,
-                        size=size,
+                        size=size or FONT_SIZE_LG,
                         italic=True,
                     ),
                 ],
@@ -142,7 +143,7 @@ class TaskTile:
                 tight=True,
             )
         return ft.Container(content=ft.Text(
-            self.display.title, weight="bold", color=title_color, style=title_style, size=size,
+            self.display.title, weight="bold", color=title_color, style=title_style, size=size or FONT_SIZE_LG,
             max_lines=2 if self.state.is_mobile else None,
             overflow=ft.TextOverflow.ELLIPSIS if self.state.is_mobile else None,
         ), expand=True if size else False, ink=True, border_radius=6,

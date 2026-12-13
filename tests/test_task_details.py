@@ -22,7 +22,7 @@ def test_calendar_keeps_the_local_selected_day():
     panel = TaskDetailsPanel(page, AppState(), Mock(), Task("Interview", 0, 3600, None, None), Mock())
     panel.pick_date(None)
     picker = page.show_dialog.call_args.args[0]
-    local_midnight = datetime(2026, 11, 16, tzinfo=datetime.now().astimezone().tzinfo)
+    local_midnight = datetime(2026, 11, 16)
     picker.on_change(Mock(control=Mock(value=local_midnight.astimezone(timezone.utc))))
     assert panel.due == date(2026, 11, 16)
 
@@ -106,6 +106,25 @@ async def test_panel_saves_empty_estimate_and_notes(services):
     assert not panel.error.visible
     assert task.estimated_seconds == 0 and task.notes == "Test note"
     page.pop_dialog.assert_called_once()
+
+
+async def test_day_selection_preserves_recurrence_and_reminders(services):
+    task = await TrebnicAPI(services).add_task("Practice", estimated_seconds=300)
+    panel = TaskDetailsPanel(Mock(height=800), services.state, services.task, task, Mock())
+    panel.repeat.value = True
+    panel.frequency.value = "weeks"
+    for index in (1, 2, 5, 6):
+        panel.days[index].value = True
+    panel.reminder.value = "19:00"
+    for index in (0, 4):
+        panel.reminder_days[index].value = True
+    await panel.save(None)
+    assert not panel.error.visible
+    await services.task.refresh_state_tasks()
+    saved = services.state.get_task_by_id(task.id)
+    assert saved.recurrence_weekdays == [1, 2, 5, 6]
+    assert saved.reminder_weekdays == [0, 4]
+    assert saved.reminder_time == "19:00"
 
 @pytest.mark.parametrize("mobile", [True, False])
 def test_project_badge_alignment_across_lists(mobile):

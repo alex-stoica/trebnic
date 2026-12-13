@@ -1,6 +1,8 @@
 from datetime import date, datetime, timedelta
 from unittest.mock import Mock
 import flet as ft
+import pytest
+import i18n
 from models.entities import AppState, Task
 from ui.pages.calendar_view import CalendarView
 from ui.pages.task_view import TasksView
@@ -32,3 +34,22 @@ def test_task_history_has_one_expanding_scroll_viewport():
     assert root.expand and root.scroll == ft.ScrollMode.AUTO
     assert view._done_section.visible
     assert view.done_list.scroll is None
+
+
+@pytest.mark.parametrize("language", ["en", "ro"])
+@pytest.mark.parametrize("mobile", [True, False])
+def test_calendar_matches_history_status_and_navigation_range(monkeypatch, language, mobile):
+    monkeypatch.setattr(i18n, "_current_language", language)
+    state = AppState(is_mobile=mobile)
+    view = CalendarView(Mock(), state, Mock(), Mock())
+    task = Task("Example", 0, 0, None, date.today(), is_failed=True)
+    failed = view._create_chip(task, is_done=True).content
+    task.is_failed = False
+    completed = view._create_chip(task, is_done=True).content
+    assert failed.value == f"{i18n.t('score_failed')} · Example" and completed.value == task.title
+    buttons = view.build().controls[0].controls[-1].controls
+    assert [button.tooltip for button in buttons] == [i18n.t(key) for key in
+        (("previous_four_days", "next_four_days") if mobile else ("previous_week", "next_week"))]
+    start, _ = view.get_visible_range()
+    buttons[1].on_click(None)
+    assert (view.get_visible_range()[0] - start).days == (4 if mobile else 7)

@@ -1,10 +1,12 @@
 """Shared project names, icons, assignment fields and active filters."""
 import flet as ft
+from typing import Callable
 
 from config import COLORS, FONT_SIZE_BASE, FONT_SIZE_LG
 from i18n import t
 from models.entities import Project
 from services.crypto import LOCKED_PLACEHOLDER
+from ui.helpers import form_dropdown
 
 
 def project_label(project: Project) -> str:
@@ -35,7 +37,7 @@ def project_dropdown(projects: list[Project], current_id: str | None) -> ft.Drop
         field.leading_icon = selected_icon(field.value)
         field.update()
 
-    field = ft.Dropdown(
+    field = form_dropdown(
         label=t("assign_to_project"), value=current_id or "",
         on_select=change,
         options=[ft.DropdownOption(key="", text=t("no_project"))] + [
@@ -45,3 +47,18 @@ def project_dropdown(projects: list[Project], current_id: str | None) -> ft.Drop
     )
     field.leading_icon = selected_icon(current_id)
     return field
+
+
+class SelectedProject(ft.Row):
+    """The active project filter, in both navigation and task lists."""
+
+    def __init__(self, project: Project, on_remove: Callable[[str], None], *, accent: bool = True) -> None:
+        name = project_label(project)
+        super().__init__([
+            project_icon(project, accent=accent),
+            ft.Text(name, size=FONT_SIZE_BASE, color=COLORS["grey"], weight="bold", max_lines=2,
+                    overflow=ft.TextOverflow.ELLIPSIS, expand=True, expand_loose=True),
+            ft.IconButton(ft.Icons.CLOSE, icon_size=18, icon_color=COLORS["grey"], width=44, height=44,
+                          tooltip=t("remove_project_filter").format(project=name),
+                          on_click=lambda _: on_remove(project.id)),
+        ], spacing=4, tight=True)

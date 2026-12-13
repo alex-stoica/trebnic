@@ -3,6 +3,7 @@ from typing import Callable, Dict, List, Any, Optional
 import threading
 import uuid
 import logging
+import inspect
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class AppEvent(Enum):
     REFRESH_UI = auto()
     SIDEBAR_REBUILD = auto()
     LANGUAGE_CHANGED = auto()
+    COLOR_SCHEME_CHANGED = auto()
 
     # Notification events
     NOTIFICATION_SCHEDULED = auto()
@@ -168,6 +170,15 @@ class EventBus:
             ]
             for sub_id in to_remove:
                 del self._listeners[event][sub_id]
+
+    async def deliver(self, event: AppEvent, data: Any) -> None:
+        callbacks = tuple(self._listeners.get(event, {}).values())
+        if not callbacks:
+            raise RuntimeError(f"No receiver for {event}")
+        for callback in callbacks:
+            result = callback(data)
+            if inspect.isawaitable(result):
+                await result
 
     def emit(self, event: AppEvent, data: Any = None) -> None:
         """Emit an event to all subscribers."""

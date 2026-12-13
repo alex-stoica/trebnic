@@ -5,11 +5,17 @@ __pycache__/
 *.apk
 *.aab
 *.ipa
+/android/extensions/*.whl
 
 # Database
 storage/
 *.db
 *.sqlite3
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+trebnic_backup*.json
+trebnic-backup*.json
 *.db-shm
 *.db-wal
 
@@ -24,6 +30,7 @@ Desktop.ini
 
 # Build artifacts
 build/
+/trebnic/_build_info.json
 nul
 
 # Developer utilities
@@ -41,12 +48,13 @@ CLAUDE.md
 .env.local
 .env.*.local
 credentials.py
+.chatgpt-bridge.json
+.chatgpt-bridge.tmp
+*.key
+*.pem
+*.jks
+*.keystore
 # Build/tool artifacts
 uv.lock
 flutter_build_log.txt
 *.log
-
-# Local databases and backups
-*.sqlite
-trebnic_backup*.json
-trebnic-backup*.json

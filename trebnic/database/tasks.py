@@ -2,14 +2,16 @@ import json
 import sqlite3
 import logging
 from datetime import date, datetime, timedelta
-from uuid import uuid4
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 from config import RecurrenceFrequency
 from database.helpers import (
     DatabaseError,
+    TaskEditConflict,
     LockedDataWriteError,
     LOCKED_PLACEHOLDER,
+    require_write_key,
     _encrypt_field,
     _decrypt_field,
     _deserialize_task_row,
@@ -21,19 +23,37 @@ logger = logging.getLogger(__name__)
 class TasksMixin:
     """Task CRUD operations mixin for the Database class."""
 
-    async def save_task(self, t: Dict[str, Any]) -> int:
+    async def save_task(self, t: Dict[str, Any], *, expected=None, append_note=None, postpone=False) -> int:
         try:
             async with self._transaction() as conn:
                 previous = None
+                values = t.copy()
                 if t.get("id") is not None:
                     async with conn.execute("SELECT * FROM tasks WHERE id=?", (t["id"],)) as cur:
                         previous = await cur.fetchone()
-                return await self._save_task(conn, t, previous)
+                    if previous is None:
+                        raise DatabaseError("Task no longer exists")
+                    values = _deserialize_task_row(previous)
+                    if postpone and values["reading_since"] and values["due_date"] is None:
+                        t.update(values)
+                        return t["id"]
+                    for key, old in (expected or {}).items():
+                        if values[key] != old and values[key] != t[key]:
+                            raise TaskEditConflict("Task changed since editing began")
+                    values.update((key, value) for key, value in t.items() if key != "created_at")
+                    if append_note is not None:
+                        if values["notes"] == LOCKED_PLACEHOLDER:
+                            raise LockedDataWriteError("Unlock the task before adding a note")
+                        parts = [part for part in (values["notes"], append_note) if part]
+                        values["notes"] = "\n\n".join(parts)
+                task_id = await self._save_task(conn, values, previous)
+            t.update(values)
+            return task_id
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
-            logger.error(f"Error saving task: {e}")
             raise DatabaseError(f"Failed to save task: {e}") from e
 
-    async def _save_task(self, conn, t, previous):
+    async def _save_task(self, conn, t, previous) -> int:
+        # Guard against saving locked placeholder data
         title = t.get("title", "")
         notes = t.get("notes", "")
         if title == LOCKED_PLACEHOLDER or notes == LOCKED_PLACEHOLDER:
@@ -53,12 +73,25 @@ class TasksMixin:
         if isinstance(completed_at, datetime):
             completed_at = completed_at.isoformat()
 
-        title = _encrypt_field(t["title"])
-        notes = _encrypt_field(t.get("notes", ""))
-
-        # Completed time entries determine spent_seconds independently of metadata edits.
+        await require_write_key(conn)
+        task_id = t.get("id")
+        title = _encrypt_field(t["title"], f"tasks.title:{task_id}") if task_id is not None else ""
+        notes = _encrypt_field(t.get("notes", ""), f"tasks.notes:{task_id}") if task_id is not None else ""
         series_id = previous["series_id"] if previous is not None else t.get("series_id")
         t["series_id"] = (series_id or uuid4().hex) if t.get("recurrent") else None
+        month_day = t.get("recurrence_month_day")
+        if not (t.get("recurrent") and t.get("recurrence_frequency") == "months"
+                and due_date and not t.get("recurrence_from_completion")):
+            month_day = None
+        elif month_day is None or (previous is not None and due_date != previous["due_date"]
+                                   and month_day == previous["recurrence_month_day"]):
+            month_day = date.fromisoformat(due_date).day
+        t["recurrence_month_day"] = month_day
+
+        # Metadata values, in column order, EXCLUDING spent_seconds. spent_seconds is
+        # canonical (sum of completed time entries) and is only ever written by the
+        # recompute helpers / migration — never by a metadata save, so a stale
+        # in-memory value cannot clobber the cache. See database/records.py.
         meta = (
             title,
             t["estimated_seconds"],
@@ -78,40 +111,48 @@ class TasksMixin:
             completed_at,
             t.get("reminder_time"),
             json.dumps(t.get("reminder_weekdays", [])),
+            t.get("reading_since"),
             t["series_id"],
+            month_day,
         )
         baseline = previous["initial_estimated_seconds"] if previous else None
         count = previous["postponements"] if previous else 0
         if previous and baseline is not None and baseline > 0 and not previous["is_done"] and not previous["is_draft"]:
             old_due = previous["due_date"]
-            if old_due and (due_date is None or due_date > old_due):
+            converted_to_reading = not previous["reading_since"] and t.get("reading_since") and due_date is None
+            if old_due and (due_date is None or due_date > old_due) and not converted_to_reading:
                 count += 1
         if baseline is None and not t.get("is_draft"):
             if t["estimated_seconds"] > 0 or t.get("is_done"):
                 baseline = max(0, t["estimated_seconds"])
         failed = int(bool(t.get("is_failed")) and bool(t.get("is_done")))
         if t.get("id") is None:
-            # Initialize tracked time on insert.
+            # INSERT sets spent_seconds for the brand-new row (0/known).
+            created_at = datetime.now()
             cursor = await conn.execute(
                 "INSERT INTO tasks "
                 "(title,estimated_seconds,project_id,"
                 "due_date,is_done,recurrent,recurrence_interval,recurrence_frequency,"
                 "recurrence_weekdays,notes,sort_order,recurrence_end_type,"
                 "recurrence_end_date,recurrence_from_completion,is_draft,completed_at,"
-                "reminder_time,reminder_weekdays,series_id,spent_seconds)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                meta + (t.get("spent_seconds", 0),)
+                "reminder_time,reminder_weekdays,reading_since,series_id,recurrence_month_day,spent_seconds,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                meta + (t.get("spent_seconds", 0), created_at.isoformat())
             )
-            await conn.execute("UPDATE tasks SET initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
-                               (baseline, count, failed, cursor.lastrowid))
-            t.update(initial_estimated_seconds=baseline, postponements=count, is_failed=failed)
+            task_id = cursor.lastrowid
+            await conn.execute(
+                "UPDATE tasks SET title=?,notes=?,initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
+                (_encrypt_field(t["title"], f"tasks.title:{task_id}"),
+                 _encrypt_field(t.get("notes", ""), f"tasks.notes:{task_id}"), baseline, count, failed, task_id))
+            t.update(initial_estimated_seconds=baseline, postponements=count, is_failed=failed, created_at=created_at)
             return cursor.lastrowid
         await conn.execute(
             "UPDATE tasks SET title=?,estimated_seconds=?,"
             "project_id=?,due_date=?,is_done=?,recurrent=?,recurrence_interval=?,"
             "recurrence_frequency=?,recurrence_weekdays=?,notes=?,sort_order=?,"
             "recurrence_end_type=?,recurrence_end_date=?,recurrence_from_completion=?,"
-            "is_draft=?,completed_at=?,reminder_time=?,reminder_weekdays=?,series_id=? WHERE id=?",
+            "is_draft=?,completed_at=?,reminder_time=?,reminder_weekdays=?,reading_since=?,series_id=?,"
+            "recurrence_month_day=? WHERE id=?",
             meta + (t["id"],)
         )
         await conn.execute("UPDATE tasks SET initial_estimated_seconds=?,postponements=?,is_failed=? WHERE id=?",
@@ -119,31 +160,54 @@ class TasksMixin:
         t.update(initial_estimated_seconds=baseline, postponements=count, is_failed=failed)
         return t["id"]
 
-    async def _finish_occurrence(self, conn, completed, previous, completed_at, failed, next_occurrence):
-        completed.update(is_done=1, completed_at=completed_at, is_failed=int(failed))
-        await self._save_task(conn, completed, previous)
-        candidate = next_occurrence(completed)
-        if candidate is None:
-            return None
-        existing = await conn.execute_fetchall(
-            "SELECT 1 FROM tasks WHERE series_id=? AND due_date=? AND id<>? LIMIT 1",
-            (completed["series_id"], candidate["due_date"].isoformat(), completed["id"]))
-        if existing:
-            return None
-        candidate["id"] = await self._save_task(conn, candidate, None)
-        return candidate
-
     async def complete_task_and_continue(self, task_id, completed_at, failed, next_occurrence):
         try:
             async with self._transaction() as conn:
-                rows = await conn.execute_fetchall("SELECT * FROM tasks WHERE id=?", (task_id,))
-                if not rows or rows[0]["is_done"]:
-                    return None, None
-                task = _deserialize_task_row(rows[0])
-                successor = await self._finish_occurrence(conn, task, rows[0], completed_at, failed, next_occurrence)
-                return task, successor
-        except (sqlite3.Error, ValueError, KeyError, TypeError) as error:
-            raise DatabaseError(f"Failed to complete task: {error}") from error
+                async with conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)) as cur:
+                    previous = await cur.fetchone()
+                completed = _deserialize_task_row(previous) if previous else None
+                successor = None
+                if completed is not None and not completed["is_done"]:
+                    successor = await self._finish_occurrence(conn, completed, previous, completed_at, failed, next_occurrence)
+            return completed, successor
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
+            raise DatabaseError(f"Failed to complete task: {e}") from e
+
+    async def _finish_occurrence(self, conn, completed, previous, completed_at, failed, next_occurrence):
+        successor = None
+        completed.update(is_done=1, completed_at=completed_at, is_failed=int(failed))
+        await self._save_task(conn, completed, previous)
+        candidate = next_occurrence(completed)
+        if candidate is not None:
+            async with conn.execute(
+                "SELECT 1 FROM tasks WHERE series_id=? AND due_date=? AND id<>? LIMIT 1",
+                (completed["series_id"], candidate["due_date"].isoformat(), completed["id"]),
+            ) as cur:
+                exists = await cur.fetchone()
+            if not exists:
+                candidate["id"] = await self._save_task(conn, candidate, None)
+                successor = candidate
+        return successor
+
+    async def get_reading_suggestion(self):
+        async with self._get_connection() as conn:
+            async with conn.execute(
+                "SELECT id,title,reading_since FROM tasks WHERE reading_since IS NOT NULL "
+                "AND is_done=0 AND is_draft=0 ORDER BY reading_since,id LIMIT 1"
+            ) as cursor:
+                book = await cursor.fetchone()
+            if book is None:
+                return None
+            async with conn.execute(
+                "SELECT MAX(e.end_time), MAX(e.end_time IS NULL) FROM time_entries e "
+                "JOIN tasks t ON t.id=e.task_id WHERE t.reading_since IS NOT NULL"
+            ) as cursor:
+                last_session, running = await cursor.fetchone()
+            if running:
+                return None
+            dates = [datetime.fromisoformat(stamp).astimezone().replace(tzinfo=None)
+                     for stamp in (book["reading_since"], last_session) if stamp]
+            return book["id"], _decrypt_field(book["title"], f"tasks.title:{book['id']}"), max(dates)
 
     async def delete_task(self, task_id: int) -> None:
         try:
@@ -237,6 +301,7 @@ class TasksMixin:
         project_ids: Optional[List[str]] = None,
         limit: Optional[int] = None,
         is_draft: Optional[bool] = False,
+        unassigned_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Load tasks with SQL-level filtering for efficient queries.
 
@@ -282,6 +347,8 @@ class TasksMixin:
                 )
                 params.extend([day_start, next_day, completed_on.isoformat()])
 
+            if unassigned_only:
+                conditions.append("(project_id IS NULL OR project_id = '')")
             if project_ids is not None and len(project_ids) > 0:
                 placeholders = ",".join("?" * len(project_ids))
                 conditions.append(f"project_id IN ({placeholders})")

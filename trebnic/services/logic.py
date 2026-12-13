@@ -3,6 +3,7 @@ import concurrent.futures
 import logging
 import hashlib
 import os
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Tuple, Optional
@@ -13,14 +14,15 @@ except ImportError:
     _CRED_API_KEY = ""
     _CRED_EMAIL = ""
 
-from config import NavItem, TaskFilter, RecurrenceFrequency
+from config import NavItem, TaskFilter, RecurrenceFrequency, normalize_color_scheme
 from database import db, DatabaseError
 from events import AppEvent, event_bus
 from i18n import set_language
 from models.entities import AppState, Task, Project, TimeEntry
 from registry import registry, Services
-from services.recurrence import calculate_next_recurrence, calculate_next_recurrence_from_date
+from services.recurrence import RecurrenceRule, calculate_next_recurrence, calculate_next_recurrence_from_date, set_initial_recurrence_date
 from services.state_manager import StateManager
+from services.settings_service import SettingsService
 
 
 def safe_parse_time(value: str, default: str) -> time:
@@ -86,8 +88,9 @@ class TaskService:
         # Initialize database schema
         await db.init_db()
 
-        # Check if database is empty and seed if needed
-        if await db.is_empty():
+        # An existing account may intentionally have no projects.
+        account_created = await db.get_setting("account_created", None)
+        if not account_created and await db.is_empty():
             await db.seed_default_data()
 
         for p_dict in await db.load_projects():
@@ -107,10 +110,12 @@ class TaskService:
         state.email_weekly_stats = await db.get_setting("email_weekly_stats", False)
         state.language = await db.get_setting("language", "en")
         set_language(state.language)
+        state.color_scheme = normalize_color_scheme(await db.get_setting("color_scheme"))
 
         # Notification settings
         state.notifications_enabled = await db.get_setting("notifications_enabled", False)
         state.notify_timer_complete = await db.get_setting("notify_timer_complete", True)
+        await SettingsService.load_quiet_hours(state)
         state.daily_digest_enabled = await db.get_setting("daily_digest_enabled", True)
         digest_time_str = await db.get_setting("daily_digest_time", "08:00")
         state.daily_digest_time = safe_parse_time(digest_time_str, "08:00")
@@ -121,10 +126,10 @@ class TaskService:
         nudge_time_str = await db.get_setting("overdue_nudge_time", "14:00")
         state.overdue_nudge_time = safe_parse_time(nudge_time_str, "14:00")
         state.task_nudges_enabled = await db.get_setting("task_nudges_enabled", True)
+        state.reading_suggestions_enabled = await db.get_setting("reading_suggestions_enabled", True)
         task_nudge_time_str = await db.get_setting("task_nudge_time", "09:00")
         state.task_nudge_time = safe_parse_time(task_nudge_time_str, "09:00")
 
-        account_created = await db.get_setting("account_created", None)
         if account_created:
             state.account_created = date.fromisoformat(account_created)
         else:
@@ -186,6 +191,7 @@ class TaskService:
         self.state.email_weekly_stats = new_state.email_weekly_stats
         self.state.language = new_state.language
         set_language(new_state.language)
+        self.state.color_scheme = new_state.color_scheme
         self.state.notifications_enabled = new_state.notifications_enabled
         self.state.notify_timer_complete = new_state.notify_timer_complete
         self.state.daily_digest_enabled = new_state.daily_digest_enabled
@@ -198,6 +204,7 @@ class TaskService:
         self.state.task_nudge_time = new_state.task_nudge_time
         self.state.account_created = new_state.account_created
         self.state.quiet_hours_start = new_state.quiet_hours_start
+        self.state.quiet_hours_enabled = new_state.quiet_hours_enabled
         self.state.quiet_hours_end = new_state.quiet_hours_end
         self.state.recovered_timer_entry = new_state.recovered_timer_entry
 
@@ -233,6 +240,7 @@ class TaskService:
         project_id: Optional[str] = None,
         estimated_seconds: int = 0,
         due_date: Optional[date] = None,
+        recurrence: Optional[RecurrenceRule] = None,
     ) -> Task:
         """Add a new task.
 
@@ -256,23 +264,39 @@ class TaskService:
             due_date=due_date,
             sort_order=max_order + 1
         )
-        task.id = await db.save_task(task.to_dict())
+        if recurrence is not None:
+            task = recurrence.apply(task)
+        await self.persist_task(task)
         return task
 
-    async def persist_task(self, task: Task) -> None:
-        """Persist task metadata to database.
+    def _sync_task(self, task, row):
+        fresh = Task.from_dict(row)
+        current = self.state.get_task_by_id(task.id)
+        task.__dict__.update(vars(fresh))
+        if current is not None and current is not task:
+            current.__dict__.update(vars(fresh))
 
-        Routes through save_task, whose UPDATE path deliberately excludes
-        spent_seconds (canonical sum of time entries). Safe for rename / due date /
-        project / recurrence / completion edits.
-        """
-        is_done = any(t.id == task.id for t in self.state.done_tasks)
-        data = task.to_dict(is_done=is_done)
-        await db.save_task(data)
-        task.series_id = data["series_id"]
-        task.initial_estimated_seconds = data["initial_estimated_seconds"]
-        task.postponements = data["postponements"]
-        task.is_failed = bool(data["is_failed"])
+    async def persist_task(self, task: Task, *, original=None) -> None:
+        """Merge edited fields with the stored task."""
+        if task.id is None:
+            data = task.to_dict()
+            data["id"] = await db.save_task(data)
+            self._sync_task(task, data)
+            return
+        before = task.saved_metadata if original is None else original
+        edited = {k: v for k, v in task.editable_metadata().items() if v != before[k]}
+        data = {"id": task.id, **edited}
+        await db.save_task(data, expected={k: before[k] for k in edited})
+        self._sync_task(task, data)
+
+    async def save_edit(self, task: Task, candidate: Task, *, original=None) -> None:
+        await self.persist_task(candidate, original=task.saved_metadata if original is None else original)
+        task.__dict__.update(vars(candidate))
+
+    async def append_note(self, task: Task, note: str) -> None:
+        data = {"id": task.id}
+        await db.save_task(data, append_note=note)
+        self._sync_task(task, data)
 
     async def update_task_details(self, task: Task, *, title: str,
                                   estimated_seconds: int, due_date: Optional[date],
@@ -280,7 +304,8 @@ class TaskService:
                                   recurrent: bool, frequency: str, interval: int,
                                   weekdays: List[int], from_completion: bool,
                                   until: Optional[date], reminder_time: Optional[str] = None,
-                                  reminder_weekdays: Optional[List[int]] = None) -> None:
+                                  reminder_weekdays: Optional[List[int]] = None,
+                                  reading: Optional[bool] = None, original=None) -> None:
         """Validate and persist one metadata edit without altering tracked time."""
         if not title.strip() or len(title.strip()) > 500:
             raise ValueError("details_invalid_title")
@@ -309,7 +334,12 @@ class TaskService:
                 raise ValueError("details_reminder_needs_date")
         else:
             reminder_days = []
-        candidate = replace(task, reminder_time=reminder_time or None,
+        reading_since = task.reading_since
+        if reading is True and not reading_since:
+            reading_since = datetime.now().isoformat()
+        elif reading is False:
+            reading_since = None
+        candidate = replace(task, reading_since=reading_since, reminder_time=reminder_time or None,
                             reminder_weekdays=reminder_days, title=title.strip(), estimated_seconds=estimated_seconds,
                             due_date=due_date, project_id=project_id, notes=notes,
                             recurrent=recurrent, recurrence_frequency=frequency_value,
@@ -319,18 +349,12 @@ class TaskService:
                             recurrence_end_type="on_date" if recurrent and until else "never",
                             recurrence_end_date=until if recurrent else None)
         if recurrent and candidate.due_date is None:
-            candidate.due_date = calculate_next_recurrence_from_date(candidate, date.today() - timedelta(days=1))
+            set_initial_recurrence_date(candidate)
             if candidate.due_date is None:
                 raise ValueError("details_invalid_until")
         if recurrent and until and until < candidate.due_date:
             raise ValueError("details_invalid_until")
-        await self.persist_task(candidate)
-        # Metadata only: a timer may update spent_seconds while the write awaits.
-        for field in ("title", "estimated_seconds", "due_date", "project_id", "notes", "recurrent", "series_id",
-                      "recurrence_frequency", "recurrence_interval", "recurrence_weekdays",
-                      "recurrence_from_completion", "recurrence_end_type", "recurrence_end_date",
-                      "reminder_time", "reminder_weekdays", "initial_estimated_seconds", "postponements"):
-            setattr(task, field, getattr(candidate, field))
+        await self.save_edit(task, candidate, original=original)
 
     def apply_spent(self, affected: Dict[int, int]) -> None:
         """Apply recomputed spent_seconds from an entry mutation to in-memory tasks.
@@ -345,34 +369,13 @@ class TaskService:
                 event_bus.emit(AppEvent.TASK_UPDATED, t)
 
     async def rename_task(self, task: Task, new_title: str) -> None:
-        """Rename a task with rollback on failure."""
-        old_title = task.title
-        task.title = new_title
-        try:
-            await self.persist_task(task)
-        except DatabaseError:
-            task.title = old_title
-            raise
+        await self.save_edit(task, replace(task, title=new_title))
 
     async def set_task_due_date(self, task: Task, due_date: Optional[date]) -> None:
-        """Set or clear a task's due date with rollback on failure."""
-        old_date = task.due_date
-        task.due_date = due_date
-        try:
-            await self.persist_task(task)
-        except DatabaseError:
-            task.due_date = old_date
-            raise
+        await self.save_edit(task, replace(task, due_date=due_date))
 
     async def set_task_estimate(self, task: Task, estimated_seconds: int) -> None:
-        """Set a task's estimated time with rollback on failure."""
-        old = task.estimated_seconds
-        task.estimated_seconds = estimated_seconds
-        try:
-            await self.persist_task(task)
-        except DatabaseError:
-            task.estimated_seconds = old
-            raise
+        await self.save_edit(task, replace(task, estimated_seconds=estimated_seconds))
 
     async def set_task_completed_at(self, task: Task, completed_at: Optional[datetime]) -> None:
         """Set or clear a task's completion timestamp with rollback on failure.
@@ -381,93 +384,50 @@ class TaskService:
         """
         if completed_at is not None:
             completed_at = min(completed_at, datetime.now())
-        old = task.completed_at
-        task.completed_at = completed_at
-        try:
-            await self.persist_task(task)
-        except DatabaseError:
-            task.completed_at = old
-            raise
+        await self.save_edit(task, replace(task, completed_at=completed_at))
 
     async def complete_task(self, task: Task, completed_at: Optional[datetime] = None, *, failed: bool = False) -> Optional[Task]:
-        """Complete an occurrence and save its successor atomically."""
+        """Complete at the supplied time or now, returning any new occurrence."""
         now = datetime.now()
-        completed_at = min(completed_at, now) if completed_at else now
-        completed, successor = await db.complete_task_and_continue(task.id, completed_at, failed, self._next_occurrence)
-        if completed:
-            task.completed_at = completed_at
-            task.is_failed = failed
-            task.initial_estimated_seconds = completed["initial_estimated_seconds"]
-            task.postponements = completed["postponements"]
-        return Task.from_dict(successor) if successor else None
+        completed_at = now if completed_at is None else min(completed_at, now)
+        timer = registry.get(Services.TIMER)
+        async with timer.finishing_task(task.id) if timer else nullcontext():
+            completed, successor = await db.complete_task_and_continue(
+                task.id, completed_at, failed, self._next_occurrence
+            )
+            if completed is not None:
+                self._sync_task(task, completed)
+        return Task.from_dict(successor) if successor is not None else None
 
     @staticmethod
-    def _next_occurrence(completed):
-        task = Task.from_dict(completed)
-        if not task.recurrent:
+    def _next_occurrence(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not row["recurrent"]:
             return None
-
+        task = Task.from_dict(row)
         if task.recurrence_from_completion:
-            base_date = task.completed_at.date() if task.completed_at else date.today()
-            next_date = calculate_next_recurrence_from_date(task, base_date)
+            next_date = calculate_next_recurrence_from_date(task, task.completed_at.date())
         else:
             next_date = calculate_next_recurrence(task)
-
-        if not next_date:
-            return None
-
-        return task.create_next_occurrence(next_date).to_dict()
+        return task.create_next_occurrence(next_date).to_dict() if next_date else None
 
     def _filter_recurring_tasks_for_today(self, tasks: List[Task], today: date) -> List[Task]:
-        """Filter recurring tasks to show only those that should appear today.
-
-        This is a pure filter - it never modifies task due_dates. Recurring tasks
-        with overdue due_dates will still appear in the Today view if today matches
-        their recurrence pattern (e.g., "every Monday" should show on Mondays).
-
-        Non-recurring tasks are included as-is. Recurring tasks are included only if:
-        - due_date == today, OR
-        - due_date < today AND today is a valid day per the recurrence pattern
-
-        Returns the filtered list.
-        """
-        result = []
-        for task in tasks:
-            # Non-recurring tasks or tasks without due_date pass through unchanged
-            if not task.recurrent or not task.due_date:
-                result.append(task)
-                continue
-
-            # Future tasks pass through unchanged
-            if task.due_date > today:
-                result.append(task)
-                continue
-
-            # Task is due today or overdue - check if today is a valid recurrence day
-            if task.recurrence_weekdays:
-                # Has weekday constraints - only include if today matches
-                if today.weekday() in task.recurrence_weekdays:
-                    result.append(task)
-                # Otherwise skip (today is not a scheduled day)
-            else:
-                # No weekday constraints - include it (daily/weekly/monthly without specific days)
-                result.append(task)
-
-        return result
+        """Apply weekday restrictions only to overdue occurrences."""
+        return [
+            task for task in tasks
+            if not task.recurrent or not task.recurrence_weekdays
+            or task.due_date is None or task.due_date >= today
+            or today.weekday() in task.recurrence_weekdays
+        ]
 
     async def uncomplete_task(self, task: Task) -> bool:
         """Mark a completed task as not done. UI should call refresh() after this."""
-        all_done = await db.load_tasks_filtered(is_done=True)
-        db_task_dict = next((t for t in all_done if t.get("id") == task.id), None)
-        if db_task_dict is None:
+        row = await db.load_task_by_id(task.id)
+        if row is None or not row["is_done"]:
             return False
 
-        db_task_dict["is_done"] = 0
-        db_task_dict["is_failed"] = 0
-        db_task_dict["completed_at"] = None
-        await db.save_task(db_task_dict)
-        task.completed_at = None
-        task.is_failed = False
+        data = {"id": task.id, "is_done": 0, "is_failed": 0, "completed_at": None}
+        await db.save_task(data, expected={"is_done": 1})
+        self._sync_task(task, data)
         return True
 
     async def delete_task(self, task: Task) -> None:
@@ -511,20 +471,18 @@ class TaskService:
         new_task.points_time_baseline_seconds = 0
         new_task.points_excluded = False
         data = new_task.to_dict()
-        new_task.id = await db.save_task(data)
-        new_task.series_id = data["series_id"]
-        return new_task
+        data["id"] = await db.save_task(data)
+        return Task.from_dict(data)
 
-    async def postpone_task(self, task: Task) -> date:
-        """Postpone task by one day with rollback on failure."""
-        current = task.due_date or date.today()
-        old_date = task.due_date
-        task.due_date = current + timedelta(days=1)
-        try:
-            await self.persist_task(task)
-        except DatabaseError:
-            task.due_date = old_date
-            raise
+    async def postpone_task(self, task: Task) -> Optional[date]:
+        due_date = (task.due_date or date.today()) + timedelta(days=1)
+        if task.id is None:
+            if task.due_date is not None or not task.reading_since:
+                await self.set_task_due_date(task, due_date)
+        else:
+            data = {"id": task.id, "due_date": due_date}
+            await db.save_task(data, expected={"due_date": task.saved_metadata["due_date"]}, postpone=True)
+            self._sync_task(task, data)
         return task.due_date
 
     async def refresh_state_tasks(self) -> None:
@@ -565,6 +523,10 @@ class TaskService:
         """
         if nav is None:
             nav = self.state.selected_nav
+        if nav == NavItem.UNASSIGNED:
+            rows = await db.load_tasks_filtered(is_done=False, unassigned_only=True)
+            tasks = [Task.from_dict(row) for row in rows]
+            return sorted(tasks, key=lambda task: task.due_date or date.max), []
         effective_project_ids = project_ids if project_ids is not None else list(self.state.selected_projects)
         today = date.today()
 
@@ -600,8 +562,6 @@ class TaskService:
         pending = [Task.from_dict(d) for d in pending_dicts]
         done = [Task.from_dict(d) for d in done_dicts]
 
-        # Filter recurring tasks to only show those scheduled for today
-        # This ensures recurring tasks only appear on their scheduled days
         if nav == NavItem.TODAY and self.state.task_filter == TaskFilter.TODAY:
             pending = self._filter_recurring_tasks_for_today(pending, today)
 
@@ -634,14 +594,7 @@ class TaskService:
         return name.lower() in all_active
 
     async def assign_project(self, task: Task, project_id: Optional[str]) -> None:
-        """Assign task to a project with rollback on failure."""
-        old_project_id = task.project_id
-        task.project_id = project_id
-        try:
-            await self.persist_task(task)
-        except DatabaseError:
-            task.project_id = old_project_id
-            raise
+        await self.save_edit(task, replace(task, project_id=project_id))
 
     async def reorder_visible_tasks(self, ordered_visible_ids: List[int]) -> None:
         """Apply a reorder of the visible set without colliding with hidden tasks.

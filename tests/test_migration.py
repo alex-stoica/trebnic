@@ -95,23 +95,22 @@ async def test_migration_is_idempotent(tmp_path):
         await _reset_singleton_to_memory()
 
 
-async def test_migration_separates_homonymous_recurring_tasks(tmp_path):
+async def test_legacy_occurrences_keep_independent_stable_ids(tmp_path):
     await _reset_singleton_to_memory()
-    old = tmp_path / "series.db"
+    old = tmp_path / "old-series.db"
     _make_old_db(old)
     with sqlite3.connect(old) as conn:
-        conn.executemany("INSERT INTO tasks(title, recurrent, due_date) VALUES ('Review', 1, ?)",
-                         [("2026-01-05",), ("2026-01-05",)])
+        conn.executemany("INSERT INTO tasks (title,recurrent,is_done) VALUES ('Review',1,?)",
+                         [(1,), (0,)])
     db_module.DB_PATH = old
     try:
-        async def read_ids():
-            await db.init_db()
-            return [(await db.load_task_by_id(task_id))["series_id"] for task_id in (2, 3)]
-
-        series = await read_ids()
-        assert all(series) and series[0] != series[1]
-        await db.close()
+        await db.init_db()
+        rows = await db.load_tasks()
+        ids = [row["series_id"] for row in rows if row["recurrent"]]
+        assert len(set(ids)) == 2 and all(ids)
+        assert rows[0]["series_id"] is None
         db._initialized = False
-        assert await read_ids() == series
+        await db.init_db()
+        assert [row["series_id"] for row in await db.load_tasks() if row["recurrent"]] == ids
     finally:
         await _reset_singleton_to_memory()

@@ -76,6 +76,16 @@ async def test_duplicate_delivery_creates_one_task(services):
     assert len(await restarted.api.get_tasks()) == 1
 
 
+async def test_two_handlers_claim_one_command(services):
+    api = TrebnicAPI(services)
+    command = {"id": "redelivery", "name": "add_task", "arguments": {"title": "Once"}}
+    left, right = (RemoteCommands(api, lambda: False) for _ in range(2))
+    results = await asyncio.gather(left.execute(command), right.execute(command))
+    assert len(await api.get_tasks()) == 1
+    assert results[0] == results[1]
+    assert results[0]["status"] == "applied"
+
+
 async def test_locked_commands_wait_without_writes(services):
     handler = RemoteCommands(TrebnicAPI(services), lambda: True)
     command = {"id": "locked-1", "name": "add_task", "arguments": {"title": "Private"}}
@@ -186,7 +196,7 @@ async def test_project_queries_filter_status_paginate_and_exclude_drafts(service
     await handler.api.add_task("Elsewhere", project_id=other.id)
     unassigned = await handler.api.add_task("Unassigned")
     projects = await handler.dispatch("get_projects", {})
-    assert {"id": project.id, "name": "Research"} in projects["projects"]
+    assert {"id": project.id, "name": "Research", "icon": project.icon, "color": project.color} in projects["projects"]
     args = {"project_id": project.id, "status": "all", "limit": 1}
     page = await handler.dispatch("get_project_tasks", args)
     assert page["total"] == 2 and page["next_offset"] == 1

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import flet as ft
 import json
+from html import escape
 import urllib.request
 import urllib.error
 from typing import Callable, Optional
@@ -19,7 +20,7 @@ from config import (
 )
 from database import db
 from i18n import t
-from ui.helpers import accent_btn, friendly_http_error, SnackService
+from ui.helpers import accent_btn, form_dropdown, friendly_http_error, SnackService
 
 logger = logging.getLogger(__name__)
 
@@ -48,35 +49,35 @@ class FeedbackPage:
 
         Pure I/O - no Flet UI calls so it's safe to run in a background thread.
         """
-        formatted_message = message.replace("\n", "<br>")
+        formatted_message = escape(message).replace("\n", "<br>")
 
         html_content = (
             '<div style="font-family: -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto,'
             ' sans-serif; max-width: 600px; margin: 0 auto;">'
             '<div style="background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);'
             ' padding: 24px; border-radius: 12px 12px 0 0;">'
-            '<h1 style="color: white; margin: 0; font-size: 20px;">New Feedback</h1></div>'
+            f'<h1 style="color: white; margin: 0; font-size: 20px;">{t("feedback_email_heading")}</h1></div>'
             '<div style="background: #f8fafc; padding: 24px; border: 1px solid #e2e8f0;'
             ' border-top: none; border-radius: 0 0 12px 12px;">'
             '<div style="background: white; padding: 16px; border-radius: 8px;'
             ' border-left: 4px solid #6366f1;">'
             '<p style="margin: 0 0 8px 0; color: #64748b; font-size: 12px;'
-            ' text-transform: uppercase; letter-spacing: 0.5px;">Category</p>'
-            f'<p style="margin: 0; color: #1e293b; font-weight: 600;">{category}</p></div>'
+            f' text-transform: uppercase; letter-spacing: 0.5px;">{t("category")}</p>'
+            f'<p style="margin: 0; color: #1e293b; font-weight: 600;">{escape(category)}</p></div>'
             '<div style="margin-top: 16px; background: white; padding: 16px;'
             ' border-radius: 8px;">'
             '<p style="margin: 0 0 8px 0; color: #64748b; font-size: 12px;'
-            ' text-transform: uppercase; letter-spacing: 0.5px;">Message</p>'
+            f' text-transform: uppercase; letter-spacing: 0.5px;">{t("message")}</p>'
             f'<p style="margin: 0; color: #1e293b; line-height: 1.6;">{formatted_message}</p>'
             '</div>'
             '<p style="margin: 24px 0 0 0; color: #94a3b8; font-size: 12px;'
-            ' text-align: center;">Sent from Trebnic App</p></div></div>'
+            f' text-align: center;">{t("feedback_email_footer")}</p></div></div>'
         )
 
         payload = json.dumps({
             "from": "Trebnic <onboarding@resend.dev>",
             "to": [email],
-            "subject": f"[{category}] Trebnic feedback",
+            "subject": f"[{category}] {t('feedback_email_subject')}",
             "html": html_content,
         }).encode("utf-8")
 
@@ -207,7 +208,7 @@ class FeedbackPage:
                         t("make_donation"),
                         icon=ft.Icons.COFFEE,
                         bgcolor=COLORS["accent"],
-                        color=COLORS["white"],
+                        color=COLORS["on_accent"],
                         on_click=self._open_donation_url,
                     )
                 ],
@@ -219,17 +220,14 @@ class FeedbackPage:
         )
 
         # Feedback Form - store as instance attrs so _on_send_click can read them
-        self._category_dd = ft.Dropdown(
-            hint_text=t("category"),
+        self._category_dd = form_dropdown(
+            label=t("category"),
             value=t("issue"),
             options=[
                 ft.dropdown.Option(t("issue")),
                 ft.dropdown.Option(t("feature_request")),
                 ft.dropdown.Option(t("other")),
             ],
-            border_color=COLORS["border"],
-            bgcolor=COLORS["input_bg"],
-            border_radius=BORDER_RADIUS,
         )
 
         self._message_field = ft.TextField(
@@ -255,7 +253,7 @@ class FeedbackPage:
                         color=COLORS["done_text"],
                     ),
                     ft.Container(height=SPACING_SM),
-                    self._category_dd,
+                    ft.Row([self._category_dd]),
                     self._message_field,
                     ft.Container(
                         content=accent_btn(t("send_feedback"), self._on_send_click),
@@ -283,7 +281,6 @@ class FeedbackPage:
             border_color=COLORS["border"],
             bgcolor=COLORS["input_bg"],
             border_radius=BORDER_RADIUS,
-            label_style=ft.TextStyle(size=FONT_SIZE_SM),
         )
 
         self._email_field = ft.TextField(
@@ -291,7 +288,6 @@ class FeedbackPage:
             border_color=COLORS["border"],
             bgcolor=COLORS["input_bg"],
             border_radius=BORDER_RADIUS,
-            label_style=ft.TextStyle(size=FONT_SIZE_SM),
         )
 
         config_card = ft.Container(

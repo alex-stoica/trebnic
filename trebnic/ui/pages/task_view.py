@@ -5,14 +5,17 @@ from typing import Callable, Dict, Any, Optional
 from config import (
     COLORS,
     BORDER_RADIUS,
-    MOBILE_VERTICAL_TRIM,
-    PADDING_4XL,
     NavItem,
     TaskFilter,
     DURATION_SLIDER_STEP,
     DURATION_SLIDER_MIN,
     DURATION_SLIDER_MAX,
     DIALOG_WIDTH_LG,
+    MOBILE_VERTICAL_TRIM,
+    PADDING_4XL,
+    FONT_SIZE_BASE,
+    FONT_SIZE_LG,
+    FONT_SIZE_XL,
     SPACING_XS,
     SPACING_SM,
     SPACING_MD,
@@ -20,12 +23,13 @@ from config import (
     SPACING_2XL,
     SPACING_3XL,
 )
-from i18n import t
+from i18n import format_date, t
+from database import DatabaseError
 from models.entities import AppState
 from services.logic import TaskService
-from ui.helpers import format_duration, accent_btn, SnackService
-from ui.components.project_controls import project_edge, project_icon, project_label
+from ui.helpers import format_duration, accent_btn, picker_date, SnackService
 from ui.components.task_tile import TaskTile
+from ui.components.project_controls import SelectedProject, project_dropdown, project_edge, project_icon, project_label
 from ui.presenters.task_presenter import TaskPresenter
 from ui.dialogs.base import open_dialog, create_option_item
 from ui.dialogs.task_dialogs import get_date_picker
@@ -55,17 +59,17 @@ class TasksView:
         self.service = service
         self.snack = snack
         self._on_open_notes = on_open_notes
+        self._refresh_generation = 0
         self.pending_details: Dict[str, Any] = {
             "estimated_minutes": 0,
             "due_date": _UNSET,
             "project_id": _UNSET,
         }
-        self._section_label: ft.Text = None  # Will be set in _build_controls
         self._done_section: ft.Column = None  # Will be set in _build_controls
         self._quick_chips: Optional[ft.Row] = None
         self._quick_due_text: Optional[ft.Text] = None
-        self._quick_project_chip: Optional[ft.PopupMenuButton] = None
         self._quick_project_text: Optional[ft.Text] = None
+        self._quick_project_chip: Optional[ft.PopupMenuButton] = None
         self._build_controls()
 
     def _build_controls(self) -> None:
@@ -95,7 +99,7 @@ class TasksView:
         )
         self._empty_title = ft.Text(
             t("all_caught_up"),
-            size=20,
+            size=FONT_SIZE_XL,
             weight="bold",
             color=COLORS["done_text"],
         )
@@ -145,7 +149,6 @@ class TasksView:
             on_submit=self._on_submit,
             on_change=self._on_change,
             border_radius=BORDER_RADIUS,
-            prefix_icon=ft.Icons.ADD_TASK,
         ) 
 
         self.submit_btn = ft.IconButton(
@@ -156,7 +159,7 @@ class TasksView:
         )
 
         self._today_chip = ft.Container(
-            content=ft.Text(t("today"), size=13, weight="bold", color="white"),
+            content=ft.Text(t("today"), size=13, weight="bold", color=COLORS["on_accent"]),
             bgcolor=COLORS["accent"],
             border_radius=20,
             padding=ft.Padding.symmetric(horizontal=16, vertical=8),
@@ -173,8 +176,27 @@ class TasksView:
         )
         self._filter_toggle = ft.Row(
             [self._today_chip, self._next_chip],
-            spacing=SPACING_MD,
+            spacing=SPACING_MD, wrap=True, run_spacing=SPACING_SM,
         )
+        self._section_label = ft.Text(size=FONT_SIZE_XL, color=COLORS["grey"], weight="bold")
+        self._project_filters = ft.Column(spacing=0, expand=True)
+        self._section_header = ft.Row([self._section_label, self._project_filters], spacing=SPACING_SM)
+
+    def _update_section_header(self) -> None:
+        self._project_filters.controls = [
+            SelectedProject(project, self._remove_project_filter)
+            for project in self.state.projects if project.id in self.state.selected_projects
+        ]
+        self._project_filters.visible = bool(self._project_filters.controls)
+        self._section_label.value = self._get_section_label()
+        self._section_label.visible = not (self.state.is_mobile and self.state.selected_nav == NavItem.TODAY)
+        self._section_header.visible = self._section_label.visible or self._project_filters.visible
+
+    def _remove_project_filter(self, project_id: str) -> None:
+        self.state.selected_projects.discard(project_id)
+        self._update_section_header()
+        event_bus.emit(AppEvent.SIDEBAR_REBUILD)
+        self.refresh()
 
     def _on_filter_change(self, value: str) -> None:
         """Handle Today/Next chip toggle."""
@@ -190,10 +212,10 @@ class TasksView:
         """Sync chip colours with the current filter state."""
         is_today = self.state.task_filter == TaskFilter.TODAY
         self._today_chip.bgcolor = COLORS["accent"] if is_today else COLORS["card"]
-        self._today_chip.content.color = "white" if is_today else COLORS["done_text"]
+        self._today_chip.content.color = COLORS["on_accent"] if is_today else COLORS["done_text"]
         self._today_chip.content.weight = "bold" if is_today else None
         self._next_chip.bgcolor = COLORS["accent"] if not is_today else COLORS["card"]
-        self._next_chip.content.color = "white" if not is_today else COLORS["done_text"]
+        self._next_chip.content.color = COLORS["on_accent"] if not is_today else COLORS["done_text"]
         self._next_chip.content.weight = "bold" if not is_today else None
 
     def _open_notes(self, e: ft.ControlEvent) -> None:
@@ -208,33 +230,37 @@ class TasksView:
     async def _on_submit(self, e: ft.ControlEvent) -> None:
         """Handle task submission - async for direct DB access."""
         title = self.task_input.value.strip()
-        if not title:
+        if not title or self.submit_btn.disabled:
             return
 
         project_id = self._resolved_project()
         due_date = self._resolved_due_date()
-
-        task = await self.service.add_task(
-            title=title,
-            project_id=project_id,
-            estimated_seconds=self.pending_details["estimated_minutes"] * 60,
-            due_date=due_date,
-        )
+        draft = self.pending_details.copy()
+        self.submit_btn.disabled = True
+        self.page.update()
+        try:
+            task = await self.service.add_task(
+                title=title, project_id=project_id, due_date=due_date,
+                estimated_seconds=draft["estimated_minutes"] * 60,
+            )
+        except DatabaseError:
+            self.snack.show(t("details_save_failed"), COLORS["danger"])
+            return
+        else:
+            if self.task_input.value.strip() == title and self.pending_details == draft:
+                self.pending_details = {"estimated_minutes": 0, "due_date": _UNSET, "project_id": _UNSET}
+                self.task_input.value = ""
+                self.details_btn.visible = False
+                if self._quick_chips is not None:
+                    self._quick_chips.visible = False
+                    self._capture_options.visible = False
+                self._refresh_quick_labels()
+        finally:
+            self.submit_btn.disabled = False
+            self.page.update()
         event_bus.emit(AppEvent.TASK_CREATED, task)
         if due_date is None and self.state.selected_nav != NavItem.INBOX:
             self.snack.show(t("task_moved_to_draft"))
-
-        self.pending_details = {
-            "estimated_minutes": 0,
-            "due_date": _UNSET,
-            "project_id": _UNSET,
-        }
-        self.task_input.value = ""
-        self.details_btn.visible = False
-        if self._quick_chips is not None:
-            self._quick_chips.visible = False
-            self._capture_options.visible = False
-        self._refresh_quick_labels()
         self.refresh()
 
     def _on_change(self, e: ft.ControlEvent) -> None:
@@ -253,8 +279,8 @@ class TasksView:
     def _resolved_project(self):
         value = self.pending_details.get("project_id", _UNSET)
         if value is _UNSET:
-            return next(iter(self.state.selected_projects), None)
-        return value
+            value = next(iter(self.state.selected_projects), None)
+        return value if self.state.get_project_by_id(value) else None
 
     def _quick_due_label(self) -> str:
         d = self._resolved_due_date()
@@ -267,7 +293,7 @@ class TasksView:
             return t("tomorrow")
         if d == today + timedelta(days=7):
             return t("next_week")
-        return d.strftime("%b %d")
+        return format_date(d, "%b %d")
 
     def _quick_project_label(self) -> str:
         pid = self._resolved_project()
@@ -293,7 +319,7 @@ class TasksView:
             def _on_pick(ev: ft.ControlEvent) -> None:
                 v = ev.control.value
                 if v is not None:
-                    self.pending_details["due_date"] = v.date() if hasattr(v, "date") else v
+                    self.pending_details["due_date"] = picker_date(v)
                     self._refresh_quick_labels()
                     self.page.update()
 
@@ -325,8 +351,8 @@ class TasksView:
 
     def _build_quick_chips(self) -> ft.Row:
         today = date.today()
-        self._quick_due_text = ft.Text(self._quick_due_label(), size=12, color=COLORS["accent"])
-        self._quick_project_text = ft.Text(self._quick_project_label(), size=12, color=COLORS["accent"])
+        self._quick_due_text = ft.Text(self._quick_due_label(), size=FONT_SIZE_LG, color=COLORS["accent"])
+        self._quick_project_text = ft.Text(self._quick_project_label(), size=FONT_SIZE_LG, color=COLORS["accent"])
 
         due_items = [
             create_option_item(ft.Icons.BLOCK, t("none_date"), lambda e: self._set_quick_due(None), as_popup=True),
@@ -343,8 +369,8 @@ class TasksView:
         ]
         for p in self.state.projects:
             proj_items.append(
-                ft.PopupMenuItem(content=ft.Row([project_icon(p), ft.Text(project_label(p))]),
-                                 on_click=lambda e, pid=p.id: self._set_quick_project(pid))
+                create_option_item(project_icon(p), project_label(p),
+                                   lambda e, pid=p.id: self._set_quick_project(pid), as_popup=True)
             )
 
         self._quick_project_chip = self._chip(ft.Icons.FOLDER_OUTLINED, self._quick_project_text, proj_items)
@@ -385,7 +411,7 @@ class TasksView:
     def _open_details(self, e: ft.ControlEvent) -> None:
         # --- State for selections within dialog ---
         selected_due: Dict[str, Any] = {"value": self._resolved_due_date()}
-        selected_proj: Dict[str, Any] = {"value": self._resolved_project()}
+        project_field = project_dropdown(self.state.projects, self._resolved_project())
 
         # ── Due date section ──────────────────────────────────────────────
         date_chips_row = ft.Row(wrap=True, spacing=SPACING_SM, run_spacing=SPACING_SM)
@@ -403,7 +429,7 @@ class TasksView:
 
         def _make_date_chip(label: str, value: Any, is_selected: bool) -> ft.Container:
             style = _due_chip_style(is_selected)
-            text_color = COLORS["white"] if is_selected else None
+            text_color = COLORS["on_accent"] if is_selected else None
             return ft.Container(
                 content=ft.Text(label, size=13, color=text_color),
                 padding=ft.Padding.symmetric(horizontal=12, vertical=8),
@@ -436,7 +462,7 @@ class TasksView:
                         and cur != today + timedelta(days=7)
                     )
                     if is_sel:
-                        lbl = cur.strftime("%b %d")
+                        lbl = format_date(cur, "%b %d")
                 else:
                     is_sel = cur == val
                 date_chips_row.controls.append(_make_date_chip(lbl, val, is_sel))
@@ -452,8 +478,7 @@ class TasksView:
 
                 def _on_pick(ev: ft.ControlEvent) -> None:
                     if ev.control.value:
-                        value = ev.control.value
-                        selected_due["value"] = value.date() if hasattr(value, "date") else value
+                        selected_due["value"] = picker_date(ev.control.value)
                         _rebuild_date_chips()
                         self.page.update()
 
@@ -467,51 +492,10 @@ class TasksView:
 
         _rebuild_date_chips()
 
-        # ── Project section ───────────────────────────────────────────────
-        project_chips_row = ft.Row(wrap=True, spacing=SPACING_SM, run_spacing=SPACING_SM)
-
-        def _make_project_chip(label: str, pid: Optional[str], color: Optional[str],
-                               is_selected: bool) -> ft.Container:
-            style = _due_chip_style(is_selected)
-            text_color = COLORS["white"] if is_selected else None
-            controls = []
-            if color:
-                controls.append(
-                    ft.Container(width=10, height=10, bgcolor=color, border_radius=5)
-                )
-            controls.append(ft.Text(label, size=13, color=text_color))
-            return ft.Container(
-                content=ft.Row(controls, spacing=SPACING_SM),
-                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
-                border_radius=BORDER_RADIUS,
-                bgcolor=style["bgcolor"],
-                border=style["border"],
-                on_click=lambda ev, p=pid: _select_project(p),
-                ink=True,
-            )
-
-        def _rebuild_project_chips() -> None:
-            cur = selected_proj["value"]
-            project_chips_row.controls.clear()
-            project_chips_row.controls.append(
-                _make_project_chip(t("no_project"), None, None, cur is None)
-            )
-            for p in self.state.projects:
-                project_chips_row.controls.append(
-                    _make_project_chip(p.name, p.id, p.color, cur == p.id)
-                )
-
-        def _select_project(pid: Optional[str]) -> None:
-            selected_proj["value"] = pid
-            _rebuild_project_chips()
-            self.page.update()
-
-        _rebuild_project_chips()
-
         # ── Estimated time section (unchanged logic) ──────────────────────
         time_label = ft.Text(
             format_duration(self.pending_details["estimated_minutes"]) if self.pending_details["estimated_minutes"] else t("not_estimated"),
-            size=16,
+            size=FONT_SIZE_BASE,
             weight="bold",
         )
 
@@ -530,7 +514,7 @@ class TasksView:
         # ── Save handler ──────────────────────────────────────────────────
         def save(ev: ft.ControlEvent) -> None:
             self.pending_details["due_date"] = selected_due["value"]
-            self.pending_details["project_id"] = selected_proj["value"]
+            self.pending_details["project_id"] = project_field.value or None
             self.pending_details["estimated_minutes"] = int(slider.value) * DURATION_SLIDER_STEP
             self._refresh_quick_labels()
             close()
@@ -544,8 +528,7 @@ class TasksView:
                     ft.Text(t("due_date"), weight="bold", size=14),
                     date_chips_row,
                     ft.Divider(height=SPACING_LG, color="transparent"),
-                    ft.Text(t("assign_to_project"), weight="bold", size=14),
-                    project_chips_row,
+                    ft.Row([project_field]),
                     ft.Divider(height=SPACING_LG, color="transparent"),
                     ft.Text(t("estimated_time"), weight="bold", size=14),
                     ft.Row(
@@ -580,14 +563,19 @@ class TasksView:
         self.page.run_task(self._refresh_async)
 
     async def _refresh_async(self) -> None:
-        """Async implementation of refresh - queries DB directly."""
+        """Apply only current results."""
+        self._refresh_generation += 1
+        generation = self._refresh_generation
+        selection = (self.state.selected_nav, self.state.task_filter, frozenset(self.state.selected_projects))
         pending, done = await self.service.get_filtered_tasks()
+        if generation != self._refresh_generation or selection != (
+            self.state.selected_nav, self.state.task_filter, frozenset(self.state.selected_projects)
+        ):
+            return
         self._refresh_quick_labels()
 
         # Update section label based on current navigation
-        if self._section_label is not None:
-            self._section_label.value = self._get_section_label()
-            self._clear_filter_button.visible = bool(self.state.selected_projects)
+        self._update_section_header()
 
         # Update done section visibility
         if self._done_section is not None:
@@ -674,6 +662,7 @@ class TasksView:
         # Update filter chip labels
         self._today_chip.content.value = t("today")
         self._next_chip.content.value = t("next")
+        self._update_section_header()
 
         # Update overdue section label
         if hasattr(self, '_overdue_label') and self._overdue_label is not None:
@@ -685,6 +674,8 @@ class TasksView:
     def _get_empty_state_content(self) -> tuple:
         """Return (icon_name, title, subtitle) for the empty state based on current nav."""
         nav = self.state.selected_nav
+        if nav == NavItem.UNASSIGNED:
+            return ft.Icons.FOLDER_OUTLINED, t("unassigned_empty"), t("enjoy_your_day")
         if nav == NavItem.INBOX:
             return ft.Icons.DRAFTS_OUTLINED, t("inbox_empty"), t("inbox_empty_hint")
         if nav == NavItem.PROJECTS:
@@ -692,34 +683,22 @@ class TasksView:
         return ft.Icons.CHECK_CIRCLE_OUTLINE, t("all_caught_up"), t("enjoy_your_day")
 
     def _get_section_label(self) -> str:
+        if self.state.selected_nav == NavItem.UNASSIGNED:
+            return t("no_project")
         if self.state.selected_nav == NavItem.TODAY:
-            label = t("section_next") if self.state.task_filter == TaskFilter.NEXT else t("section_today")
-        elif self.state.selected_nav == NavItem.INBOX:
-            label = t("section_inbox")
-        else:
-            label = t("section_tasks")
-        projects = [p.name for p in self.state.projects if p.id in self.state.selected_projects]
-        return " · ".join([label, *projects])
+            return t("section_next") if self.state.task_filter == TaskFilter.NEXT else t("section_today")
+        if self.state.selected_nav == NavItem.INBOX:
+            return t("section_inbox")
+        return t("section_tasks")
 
     def _should_show_done_section(self) -> bool:
         """Hide empty completion sections."""
         return bool(self.done_list.controls)
 
-    def _clear_project_filter(self, e=None) -> None:
-        self.state.selected_projects.clear()
-        event_bus.emit(AppEvent.SIDEBAR_REBUILD)
-        self.refresh()
-
     def build(self) -> ft.Column:
-        self._section_label = ft.Text(self._get_section_label(), color=COLORS["grey"], weight="bold")
-        self._clear_filter_button = ft.IconButton(
-            ft.Icons.CLOSE, tooltip=t("clear_project_filter"),
-            on_click=self._clear_project_filter,
-            visible=bool(self.state.selected_projects),
-        )
-
         # Sync chip styles with current state
         self._update_chip_styles()
+        self._update_section_header()
 
         # Only show filter toggle in Tasks (TODAY) nav
         show_toggle = self.state.selected_nav == NavItem.TODAY
@@ -740,6 +719,7 @@ class TasksView:
                         ),
                         ft.Text(
                             t("section_done"),
+                            size=FONT_SIZE_XL,
                             color=COLORS["done_text"],
                             weight="bold",
                         ),
@@ -754,6 +734,7 @@ class TasksView:
 
         self._overdue_label = ft.Text(
             t("section_overdue"),
+            size=FONT_SIZE_XL,
             color=COLORS["danger"],
             weight="bold",
         )
@@ -791,9 +772,8 @@ class TasksView:
                 self._capture_options,
                 self._filter_row,
                 ft.Divider(height=SPACING_XS, color="transparent"),
+                self._section_header,
                 self._overdue_section,
-                ft.Row([self._section_label, self._clear_filter_button],
-                    visible=not (self.state.is_mobile and show_toggle)),
                 self.empty_state,
                 self.task_list,
                 ft.Divider(height=SPACING_SM, color="transparent"),

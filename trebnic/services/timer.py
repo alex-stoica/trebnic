@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_SECONDS = 30
 
 
+@dataclass
+class _NotificationStart:
+    token: str
+    saved: Future[bool] = field(default_factory=Future)
+
+
 @dataclass(eq=False)
 class _Session:
     task: Task
@@ -28,6 +34,7 @@ class _Session:
     loop: Optional[asyncio.AbstractEventLoop] = None
     heartbeat_seconds: int = 0
     job: object = None
+    notification: _NotificationStart | None = None
 
 
 class TimerService:
@@ -45,6 +52,7 @@ class TimerService:
         self._session: Optional[_Session] = None
         self._sessions: list[_Session] = []
         self._completing = Counter()
+        self._pending_restores = 0
         self._jobs = set()
         self._state_lock = RLock()
         self._storage_lock = asyncio.Lock()
@@ -67,9 +75,18 @@ class TimerService:
         return job
 
     def start(self, task: Task, *, recovered: Optional[TimeEntry] = None) -> bool:
-        """Reserve a session before scheduling its writes."""
+        """Reserve a timer before writing."""
+        return self._start(task, recovered, None)
+
+    async def start_from_notification(self, task: Task, token: str) -> bool:
+        request = _NotificationStart(token)
+        if not self._start(task, None, request):
+            return False
+        return await asyncio.shield(asyncio.wrap_future(request.saved))
+
+    def _start(self, task: Task, recovered: TimeEntry | None, request: _NotificationStart | None) -> bool:
         with self._state_lock:
-            if (self._closed or self.running
+            if (self._closed or self._pending_restores or self.running
                     or self._completing[task.id] or task.completed_at is not None):
                 return False
             if self._schedule_async is None or self._time_entry_svc is None:
@@ -77,7 +94,7 @@ class TimerService:
             if task.id is None:
                 raise ValueError("Save the task before starting its timer")
             entry = TimeEntry(task_id=task.id, start_time=datetime.now())
-            session = _Session(task, entry, recovered)
+            session = _Session(task, entry, recovered, notification=request)
             self._session = session
             self._sessions.append(session)
             self.active_task, self.current_entry = task, entry
@@ -88,7 +105,8 @@ class TimerService:
                 self._detach(session)
                 self._sessions.remove(session)
                 raise
-            event_bus.emit(AppEvent.TIMER_STARTED, task)
+            if request is None:
+                event_bus.emit(AppEvent.TIMER_STARTED, task)
             return True
 
     def _detach(self, session: _Session) -> None:
@@ -110,7 +128,18 @@ class TimerService:
                     await self._reap_orphaned_entries(session.recovered.id)
                     await self._bank_entry(session.recovered)
                     session.recovered = None
-                if session.entry.id is None:
+                if request := session.notification:
+                    session.entry.id = await self._time_entry_svc.start_notification_timer(session.entry, request.token)
+                    session.notification = None
+                    with self._state_lock:
+                        if session.entry.id is None:
+                            self._detach(session)
+                            request.saved.set_result(False)
+                            return None
+                        if self._session is session:
+                            event_bus.emit(AppEvent.TIMER_STARTED, session.task)
+                    request.saved.set_result(True)
+                elif session.entry.id is None:
                     session.entry.id = await self._time_entry_svc.save_time_entry(session.entry)
             while session.end is None:
                 try:
@@ -141,6 +170,9 @@ class TimerService:
                     event_bus.emit(AppEvent.TIMER_FAILED, str(exc))
             return exc
         finally:
+            if request := session.notification:
+                request.saved.set_exception(DatabaseError("Timer start was not confirmed"))
+                retry_stop = False
             with self._state_lock:
                 if not retry_stop:
                     self._sessions.remove(session)
@@ -264,6 +296,18 @@ class TimerService:
         for error in results:
             if error is not None:
                 raise error
+
+    @asynccontextmanager
+    async def restoring_backup(self):
+        with self._state_lock:
+            self._pending_restores += 1
+        try:
+            await self.finish_matching(lambda _: True)
+            async with self._storage_lock:
+                yield
+        finally:
+            with self._state_lock:
+                self._pending_restores -= 1
 
     @asynccontextmanager
     async def finishing_task(self, task_id):

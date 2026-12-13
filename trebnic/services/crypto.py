@@ -73,7 +73,9 @@ GCM_NONCE_SIZE = 12           # 96-bit nonce (recommended for GCM)
 GCM_TAG_SIZE = 16             # 128-bit authentication tag
 
 # Encrypted field format prefix (for identification)
-ENCRYPTED_PREFIX = "ENC:1:"   # Version 1 encryption format
+LEGACY_PREFIX = "ENC:1:"
+ENCRYPTED_PREFIX = "ENC:2:"
+ENCRYPTED_PREFIXES = (ENCRYPTED_PREFIX, LEGACY_PREFIX)
 
 # Placeholder shown when app is locked and encrypted data can't be decrypted
 LOCKED_PLACEHOLDER = "[Locked]"
@@ -89,26 +91,25 @@ class EncryptedData:
     nonce: bytes       # 12 bytes
     ciphertext: bytes  # Variable length (plaintext + 16-byte tag)
 
+    binding: bytes = b""
+
     def to_string(self) -> str:
-        """Encode to base64 string for database storage."""
-        combined = self.nonce + self.ciphertext
-        return ENCRYPTED_PREFIX + base64.b64encode(combined).decode('utf-8')
+        prefix = ENCRYPTED_PREFIX if self.binding else LEGACY_PREFIX
+        return prefix + base64.b64encode(self.binding + self.nonce + self.ciphertext).decode("ascii")
 
     @classmethod
     def from_string(cls, data: str) -> Optional["EncryptedData"]:
-        """Decode from base64 string. Returns None if format is invalid."""
-        if not data.startswith(ENCRYPTED_PREFIX):
+        if not data.startswith(ENCRYPTED_PREFIXES):
             return None
         try:
-            combined = base64.b64decode(data[len(ENCRYPTED_PREFIX):])
-            if len(combined) < GCM_NONCE_SIZE + GCM_TAG_SIZE:
-                return None
-            return cls(
-                nonce=combined[:GCM_NONCE_SIZE],
-                ciphertext=combined[GCM_NONCE_SIZE:]
-            )
+            raw = base64.b64decode(data[len(ENCRYPTED_PREFIX):], validate=True)
         except (ValueError, TypeError):
             return None
+        start = 32 if data.startswith(ENCRYPTED_PREFIX) else 0
+        end = start + GCM_NONCE_SIZE
+        if len(raw) < end + GCM_TAG_SIZE:
+            return None
+        return cls(raw[start:end], raw[end:], raw[:start])
 
 
 # ============================================================================
@@ -153,6 +154,22 @@ def derive_key(password: str, salt: bytes) -> bytes:
     if ARGON2_AVAILABLE:
         return derive_key_argon2(password, salt)
     return derive_key_pbkdf2(password, salt)
+
+
+def _binding(context: str) -> bytes:
+    return hashlib.sha256(("trebnic:2:" + context).encode("utf-8")).digest()
+
+
+def _encrypt_text(cipher, plaintext: str, context: Optional[str] = None) -> str:
+    nonce = secrets.token_bytes(GCM_NONCE_SIZE)
+    binding = _binding(context) if context is not None else b""
+    ciphertext = cipher.encrypt(nonce, plaintext.encode("utf-8"), binding or None)
+    return EncryptedData(nonce, ciphertext, binding).to_string()
+
+
+def make_field_encryptor(key: bytes) -> Callable[[str, str], str]:
+    cipher = AESGCM(key)
+    return lambda value, context: _encrypt_text(cipher, value, context)
 
 
 def generate_salt() -> bytes:
@@ -229,6 +246,7 @@ class CryptoService:
                     cls._instance = super().__new__(cls)
                     cls._instance._key: Optional[bytes] = None
                     cls._instance._aesgcm: Optional[AESGCM] = None
+                    cls._instance.protection_enabled = False
         return cls._instance
 
     @property
@@ -260,21 +278,18 @@ class CryptoService:
         """Return the raw encryption key, or None if not derived yet."""
         return self._key
 
-    def make_field_decryptor(self) -> Callable[[str], Optional[str]]:
-        """Capture the current AESGCM instance and return a standalone decrypt function.
+    def make_field_decryptor(self, key: Optional[bytes] = None) -> Callable[..., Optional[str]]:
+        """Capture an independent decryptor for the supplied or current key."""
+        captured_aesgcm = AESGCM(key) if key is not None else self._aesgcm
 
-        Useful for preserving old-key decryption before a key swap.
-        """
-        captured_aesgcm = self._aesgcm
-
-        def _decrypt(encrypted: str) -> Optional[str]:
+        def _decrypt(encrypted: str, context: Optional[str] = None) -> Optional[str]:
             if not CRYPTO_AVAILABLE or captured_aesgcm is None:
                 return None
             data = EncryptedData.from_string(encrypted)
-            if data is None:
+            if data is None or (context is not None and data.binding != _binding(context)):
                 return None
             try:
-                plaintext_bytes = captured_aesgcm.decrypt(data.nonce, data.ciphertext, None)
+                plaintext_bytes = captured_aesgcm.decrypt(data.nonce, data.ciphertext, data.binding or None)
                 return plaintext_bytes.decode('utf-8')
             except (InvalidTag, ValueError) as e:
                 logger.warning(f"Decryption with captured key failed: {e}")
@@ -347,94 +362,26 @@ class CryptoService:
             self._key = None
             self._aesgcm = None
 
-    def encrypt_field(self, plaintext: str) -> str:
-        """Encrypt a field value for storage.
+    def encrypt_field(self, plaintext: str, context: Optional[str] = None) -> str:
+        if not CRYPTO_AVAILABLE or self._aesgcm is None:
+            raise RuntimeError("Encryption unavailable or locked")
+        return _encrypt_text(self._aesgcm, plaintext, context)
 
-        Args:
-            plaintext: The sensitive data to encrypt
-
-        Returns:
-            Encrypted string in format "ENC:1:<base64(nonce + ciphertext + tag)>"
-
-        Raises:
-            RuntimeError: If encryption is not available or key not derived
-        """
-        if not CRYPTO_AVAILABLE:
-            raise RuntimeError("Encryption not available - install cryptography library")
-        if self._aesgcm is None:
-            raise RuntimeError("Encryption key not derived - unlock the app first")
-
-        # Generate unique nonce for this encryption
-        nonce = secrets.token_bytes(GCM_NONCE_SIZE)
-
-        # Encrypt with AES-GCM (includes authentication tag)
-        ciphertext = self._aesgcm.encrypt(nonce, plaintext.encode('utf-8'), None)
-
-        return EncryptedData(nonce=nonce, ciphertext=ciphertext).to_string()
-
-    def decrypt_field(self, encrypted: str) -> Optional[str]:
-        """Decrypt a field value from storage.
-
-        Args:
-            encrypted: The encrypted string from the database
-
-        Returns:
-            Decrypted plaintext, or None if decryption fails
-
-        Note:
-            Returns None rather than raising on decryption failure
-            to handle graceful degradation (e.g., wrong key, corrupted data)
-        """
-        if not CRYPTO_AVAILABLE:
-            logger.warning("Encryption not available - returning None")
-            return None
-        if self._aesgcm is None:
-            logger.warning("Encryption key not derived - returning None")
-            return None
-
-        data = EncryptedData.from_string(encrypted)
-        if data is None:
-            # Not an encrypted field or invalid format
-            return None
-
-        try:
-            plaintext_bytes = self._aesgcm.decrypt(data.nonce, data.ciphertext, None)
-            return plaintext_bytes.decode('utf-8')
-        except (InvalidTag, ValueError) as e:
-            # Decryption failed - wrong key, corrupted data, or tampered
-            logger.warning(f"Decryption failed: {e}")
-            return None
+    def decrypt_field(self, encrypted: str, context: Optional[str] = None) -> Optional[str]:
+        return self.make_field_decryptor()(encrypted, context)
 
     def is_encrypted(self, value: str) -> bool:
-        """Check if a value is in encrypted format."""
-        return value.startswith(ENCRYPTED_PREFIX)
+        return value.startswith(ENCRYPTED_PREFIXES)
 
-    def encrypt_if_unlocked(self, plaintext: str) -> str:
-        """Encrypt if the key is available, otherwise return plaintext.
-
-        This allows gradual migration - fields are encrypted when the
-        app is unlocked, but still readable when encryption is disabled.
-        """
-        if self.is_unlocked and CRYPTO_AVAILABLE:
-            return self.encrypt_field(plaintext)
+    def encrypt_if_unlocked(self, plaintext: str, context: Optional[str] = None) -> str:
+        if self.is_unlocked or self.protection_enabled:
+            return self.encrypt_field(plaintext, context)
         return plaintext
 
-    def decrypt_if_encrypted(self, value: str) -> str:
-        """Decrypt if the value is encrypted, otherwise return as-is.
-
-        This allows reading both encrypted and plaintext values during migration.
-        When the app is locked or decryption fails, returns LOCKED_PLACEHOLDER
-        instead of gibberish encrypted data.
-        """
+    def decrypt_if_encrypted(self, value: str, context: Optional[str] = None) -> str:
         if self.is_encrypted(value):
-            # If app is locked, return placeholder immediately
-            if not self.is_unlocked:
-                return LOCKED_PLACEHOLDER
-            decrypted = self.decrypt_field(value)
-            if decrypted is not None:
-                return decrypted
-            # Decryption failed (wrong key, corrupted data) - return placeholder
-            return LOCKED_PLACEHOLDER
+            decrypted = self.decrypt_field(value, context)
+            return decrypted if decrypted is not None else LOCKED_PLACEHOLDER
         return value
 
     @classmethod

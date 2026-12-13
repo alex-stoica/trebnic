@@ -1,6 +1,6 @@
 # Trebnic development
 
-From the repository root: `poetry install`, then
+With Python 3.14 or newer, run `poetry install -E dev` from the repository root, then
 `poetry run flet run trebnic/main.py`.
 
 ## Android
@@ -9,7 +9,6 @@ Enable USB debugging and authorize the device in `adb devices`. Put Flutter on P
 On Windows, set `PYTHONIOENCODING=utf-8`.
 
 ```sh
-poetry install -E dev
 poetry run python build_android.py
 adb install -r build/apk/trebnic.apk
 ```
@@ -19,14 +18,13 @@ To regenerate the included cryptography wheels on Linux, run `bash android/build
 
 ## Chat recurrence
 
-The phone command bridge supports `set_recurrence` and `clear_recurrence` on
-pending tasks. `set_recurrence` accepts `task_id`, `frequency` (`days`, `weeks`,
-`months`), `interval` (1–1000), `weekdays` (unique integers, Monday=0 through
-Sunday=6, weekly only), `from_completion` (boolean), and `until` (inclusive
-YYYY-MM-DD or null). It uses the app's existing initial-date calculation from
-yesterday; the returned `due_date` is the resulting first occurrence.
-Clearing recurrence preserves the due date. Task lists include the recurrence
-rule. New recurring tasks use `add_task` followed by `set_recurrence`.
+For pending tasks, `set_recurrence` accepts `task_id`, `frequency` (`days`, `weeks`,
+`months`), `interval` (1–1000), weekly `weekdays` (unique, Monday=0 to Sunday=6),
+`from_completion` (boolean), and inclusive `until` (YYYY-MM-DD or null).
+Monthly schedules based on due dates keep the chosen `due_date` and its day
+across short months. Otherwise the first occurrence is calculated from yesterday.
+`clear_recurrence` keeps the due date. Task lists show the rule. For new tasks,
+call `add_task` then `set_recurrence`.
 
 The hosted MCP service and Android app must both be updated. Every mutation
 uses a unique `request_key`; retry the same intent with the same key and check

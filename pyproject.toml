@@ -1,28 +1,29 @@
 [project]
 name = "trebnic"
-version = "0.2.1"
+version = "0.3.7"
 description = "Privacy-first task manager with timer tracking, recurring tasks, and calendar view"
 authors = [
-    {name = "Alex Stoica", email = "alexstoica@protonmail.com"}
+    {name = "Alex Stoica"}
 ]
 readme = "README.md"
-license = {text = "MIT"}
-requires-python = ">=3.13"
+license = "MIT"
+requires-python = ">=3.14"
 keywords = ["task-manager", "todo", "timer", "productivity", "flet", "privacy"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Other Environment",
     "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Office/Business :: Scheduling",
     "Topic :: Utilities",
 ]
 dependencies = [
     "flet (==1.1.2)",
+    "flet-secure-storage (==1.1.2)",
     "flet-movable (==0.2.0)",
+    "msgpack>=1.2.4,<2",
     "aiosqlite>=0.19.0",
     "cryptography==50.0.2",
     "argon2-cffi>=25.1.0",
@@ -30,16 +31,12 @@ dependencies = [
     "python-dotenv>=1.2.1",
 
     "plyer>=2.1.0",
-    "flet-android-notifications (==0.12.0)",
-    "flet-android-background (==0.0.4)",
+    "flet-android-notifications (==0.13.0)",
+    "flet-android-background (==0.1.0)",
     "flet-stt==0.2.0",
     "flet-circular-slider==0.8.1",
     "requests (>=2.32.5,<3.0.0)",
 ]
-
-[tool.poetry.group.android.dependencies]
-flet-android-background = {path = "android/extensions/flet_android_background-0.0.4-py3-none-any.whl"}
-flet-android-notifications = {path = "android/extensions/flet_android_notifications-0.12.0-py3-none-any.whl"}
 
 [project.optional-dependencies]
 dev = [
@@ -60,16 +57,16 @@ build-backend = "poetry.core.masonry.api"
 [tool.flet]
 org = "ai.stoica"
 product = "Trebnic"
-build_number = 3
+build_number = 11
 
 [tool.flet.app]
 module = "main"
 path = "trebnic"
-exclude = ["flet_android_notifications"]
-
-[tool.flet.android.dev_packages]
-flet-android-background = "android/extensions/flet_android_background-0.0.4-py3-none-any.whl"
-flet-android-notifications = "android/extensions/flet_android_notifications-0.12.0-py3-none-any.whl"
+exclude = [
+    "flet_android_notifications", ".env", ".env.*", "credentials.py", "storage",
+    ".chatgpt-bridge.*", "*.db", "*.db-*", "*.sqlite*", "trebnic*backup*.json",
+    "cpy_files.py", "*.md",
+]
 
 [tool.flet.android.permission]
 "android.permission.POST_NOTIFICATIONS" = true
@@ -79,4 +76,5 @@ flet-android-notifications = "android/extensions/flet_android_notifications-0.12
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["trebnic"]

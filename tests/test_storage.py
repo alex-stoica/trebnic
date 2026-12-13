@@ -42,3 +42,11 @@ def test_desktop_keeps_local_database(tmp_path):
     _settings_process(tmp_path, None, 'await db.set_setting("theme", "dark")')
     assert (tmp_path / "trebnic.db").is_file()
     assert _settings_process(tmp_path, None, 'print(await db.get_setting("theme"))') == "dark"
+
+
+def test_notification_generation_survives_restore_reset_and_restart(tmp_path):
+    assert _settings_process(tmp_path, None, 'print(db.data_generation)') == "0"
+    _settings_process(tmp_path, None, 'await db.import_all([], [], [], [], {"local_data_generation": 99})')
+    assert _settings_process(tmp_path, None, 'print(db.data_generation)') == "1"
+    _settings_process(tmp_path, None, 'await db.clear_all()')
+    assert _settings_process(tmp_path, None, 'print(db.data_generation)') == "2"

@@ -1,14 +1,16 @@
 import asyncio
+import json
 from datetime import datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
 
 from api import TrebnicAPI
-from database import DatabaseError
+from database import DatabaseError, db
 from events import AppEvent, event_bus
 from models.entities import Task, TimeEntry
+from services.notification_service import NotificationService
 from services.timer import TimerService
 from ui.timer_controller import TimerController
 
@@ -369,6 +371,180 @@ async def test_real_database_tracks_and_recovers_canonical_totals(services, monk
     assert len(entries) == 2 and all(not e.is_running for e in entries)
     assert item.spent_seconds == 681
     timer.cleanup()
+
+
+@pytest.fixture
+def handle_notification(monkeypatch):
+    monkeypatch.setattr(NotificationService, "_instance", None)
+    svc = NotificationService()
+
+    async def handle(action, task_id):
+        task = Task.from_dict(await db.load_task_by_id(task_id))
+        payload = json.loads(svc._encode_payload(task_id, svc._task_nudge_payload(task, datetime.now().date())))
+        return await svc.handle_task_notification_action(action, task_id, db.data_generation, payload)
+
+    return handle
+
+
+@pytest.fixture
+def notification_timer(services, monkeypatch):
+    Clock.value = datetime.now() - timedelta(hours=1)
+    monkeypatch.setattr("services.timer.datetime", Clock)
+    timer = services.timer
+    timer.inject_dependencies(services.time_entry, services.task, lambda fn: asyncio.create_task(fn()))
+    return timer
+
+
+@pytest.mark.parametrize("elapsed", [10, 180])
+async def test_restore_drains_timer_before_reusing_entry_id(services, notification_timer, monkeypatch, elapsed):
+    api = TrebnicAPI(services)
+    timer = notification_timer
+    old = await api.add_task("Original task")
+    restoring, resume = asyncio.Event(), asyncio.Event()
+    reconcile = db._reconcile_spent_seconds
+
+    async def pause_import(conn):
+        restoring.set()
+        await resume.wait()
+        await reconcile(conn)
+
+    monkeypatch.setattr(db, "_reconcile_spent_seconds", pause_import)
+    assert timer.start(old)
+    Clock.value += timedelta(seconds=elapsed)
+    backup = {
+        "version": 1, "projects": [], "tasks": [{"id": 20, "title": "Restored task"}],
+        "time_entries": [{"id": 1, "task_id": 20, "start_time": "2025-03-01T10:00:00",
+                          "end_time": "2025-03-01T10:30:00"}],
+    }
+    job = asyncio.create_task(api.import_data(backup))
+    try:
+        await asyncio.wait_for(restoring.wait(), timeout=3)
+        assert not timer.running
+        assert not timer.start(old)
+    finally:
+        resume.set()
+        await job
+    restored = services.state.get_task_by_id(20)
+    assert restored.spent_seconds == 1800
+    assert timer.start(restored)
+    timer.stop()
+    await timer.wait_closed()
+    entries = await api.get_time_entries(20)
+    assert [(entry.id, entry.duration_seconds) for entry in entries] == [(1, 1800)]
+
+
+async def test_invalid_backup_preserves_running_timer(services, notification_timer):
+    api = TrebnicAPI(services)
+    old = await api.add_task("Original task")
+    timer = notification_timer
+    assert timer.start(old)
+    try:
+        with pytest.raises((DatabaseError, ValueError)):
+            await api.import_data({"version": 1, "projects": [],
+                                   "tasks": [{"id": 20, "title": "Invalid date", "due_date": "2026-02-31"}]})
+        assert timer.active_task is old
+        assert (await db.load_task_by_id(old.id))["title"] == "Original task"
+    finally:
+        timer.stop()
+        await timer.wait_closed()
+
+
+@pytest.mark.parametrize("seconds", [20, 185])
+async def test_notification_done_banks_matching_timer_once(services, notification_timer, handle_notification, seconds):
+    task = await TrebnicAPI(services).add_task("Timed work")
+    timer = notification_timer
+    assert timer.start(task)
+    Clock.value += timedelta(seconds=seconds)
+    assert await handle_notification("task_done", task.id) == "done"
+    assert await handle_notification("task_done", task.id) == "noop"
+    row = await db.load_task_by_id(task.id)
+    entries = await services.time_entry.load_time_entries_for_task(task.id)
+    assert row["is_done"] and not timer.running
+    assert all(not entry.is_running for entry in entries)
+    assert len(entries) == int(seconds >= 60)
+    assert row["spent_seconds"] == (seconds if seconds >= 60 else 0)
+
+
+async def test_notification_done_keeps_other_timer_running(services, notification_timer, handle_notification):
+    api = TrebnicAPI(services)
+    first = await api.add_task("First")
+    second = await api.add_task("Second")
+    assert notification_timer.start(first)
+    try:
+        assert await handle_notification("task_done", second.id) == "done"
+        assert notification_timer.running and notification_timer.active_task.id == first.id
+    finally:
+        notification_timer.stop()
+        await notification_timer.wait_closed()
+
+
+async def test_notification_done_retries_failed_timer_write(services, notification_timer, handle_notification, monkeypatch):
+    task = await TrebnicAPI(services).add_task("Retry")
+    assert notification_timer.start(task)
+    Clock.value += timedelta(seconds=150)
+    with monkeypatch.context() as patch:
+        patch.setattr(services.time_entry, "save_entry_with_recompute", AsyncMock(side_effect=DatabaseError("busy")))
+        with pytest.raises(DatabaseError, match="busy"):
+            await handle_notification("task_done", task.id)
+    assert not (await db.load_task_by_id(task.id))["is_done"]
+    Clock.value += timedelta(seconds=100)
+    assert await handle_notification("task_done", task.id) == "done"
+    assert (await db.load_task_by_id(task.id))["spent_seconds"] == 150
+    assert len(await services.time_entry.load_time_entries_for_task(task.id)) == 1
+
+
+async def test_cannot_restart_timer_during_notification_completion(services, notification_timer, handle_notification, monkeypatch):
+    task = await TrebnicAPI(services).add_task("Concurrent taps")
+    before_save = asyncio.Event()
+    resume_save = asyncio.Event()
+    complete = db._finish_occurrence
+
+    async def delayed_save(*args):
+        before_save.set()
+        await resume_save.wait()
+        return await complete(*args)
+
+    monkeypatch.setattr(db, "_finish_occurrence", delayed_save)
+    job = asyncio.create_task(handle_notification("task_done", task.id))
+    await asyncio.wait_for(before_save.wait(), 3)
+    try:
+        assert not notification_timer.start(task)
+    finally:
+        resume_save.set()
+        await job
+    assert not notification_timer.start(task)
+
+
+async def test_old_notification_cannot_start_a_completed_task(services, monkeypatch):
+    from types import SimpleNamespace
+    from app import TrebnicApp
+
+    api = TrebnicAPI(services)
+    task = await api.add_task("Legacy completion")
+    await api.complete_task(task)
+    await services.task.set_task_completed_at(task, None)
+    emit = Mock()
+    monkeypatch.setattr(event_bus, "emit", emit)
+    view = SimpleNamespace(page=Mock(), nav_manager=Mock(), service=services.task, state=services.state)
+    await TrebnicApp._on_notification_tapped(view, {"action_id": "task_start", "task_id": task.id,
+                                              "payload": {"data_generation": db.data_generation}})
+    assert all(call.args[0] != AppEvent.TASK_START_TIMER_REQUESTED for call in emit.call_args_list)
+
+
+async def test_recovery_banks_legacy_timer_on_completed_task(services, notification_timer):
+    api = TrebnicAPI(services)
+    task = await api.add_task("Finished before upgrade")
+    await api.complete_task(task)
+    entry = TimeEntry(task_id=task.id, start_time=Clock.value, heartbeat_at=Clock.value + timedelta(seconds=90))
+    entry.id = await services.time_entry.save_time_entry(entry)
+    services.state.recovered_timer_entry = entry
+    page = Mock()
+    controller = TimerController(page, notification_timer, Mock(), Mock())
+    controller.recover_timer(services.state)
+    await page.run_task.call_args.args[0]()
+    assert not notification_timer.running
+    assert (await db.load_task_by_id(task.id))["spent_seconds"] == 90
+    controller.cleanup()
 
 
 @pytest.mark.parametrize("kind", ["task", "project", "recurring"])

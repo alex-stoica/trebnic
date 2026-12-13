@@ -21,10 +21,11 @@ from config import (
     PADDING_2XL,
 )
 from events import event_bus, AppEvent, Subscription
-from i18n import format_count, t
+from i18n import format_count, format_date, t
 from models.entities import AppState
 from registry import registry, Services
 from services.stats import stats_service
+from ui.components.project_controls import project_edge, project_label
 from ui.helpers import seconds_to_time, SnackService
 
 
@@ -124,7 +125,7 @@ class StatsPage:
         """Build a single stat card."""
         content_controls = [
             ft.Icon(icon, color=icon_color, size=24),
-            ft.Text(title, weight="bold", size=FONT_SIZE_BASE),
+            ft.Text(title, weight="bold", size=FONT_SIZE_XL),
             ft.Text(value, size=FONT_SIZE_XL, weight="bold", color=COLORS["accent"]),
         ]
         if subtitle:
@@ -316,19 +317,12 @@ class StatsPage:
             est_pending_height = max(est_pending_height, 2) if est_pend_secs > 0 else 0
 
             # Format durations for tooltips
-            tracked_text = (
-                seconds_to_time(day_stat.tracked_seconds)
-                if day_stat.tracked_seconds > 0 else "0m"
-            )
-            est_done_text = (
-                seconds_to_time(est_done_secs) if est_done_secs > 0 else "0m"
-            )
-            est_pending_text = (
-                seconds_to_time(est_pend_secs) if est_pend_secs > 0 else "0m"
-            )
+            tracked_text = seconds_to_time(day_stat.tracked_seconds)
+            est_done_text = seconds_to_time(est_done_secs)
+            est_pending_text = seconds_to_time(est_pend_secs)
 
             # Day label with date
-            day_label = day_stat.date.strftime("%a")
+            day_label = format_date(day_stat.date, "%a")
             date_label = day_stat.date.strftime("%d")
             is_today = day_stat.date == today
 
@@ -338,7 +332,7 @@ class StatsPage:
             tracked_bar = ft.Container(
                 width=bar_width,
                 height=tracked_height,
-                bgcolor=COLORS["accent"],
+                bgcolor=COLORS["tracked"],
                 border_radius=3,
                 tooltip=f"{t('tooltip_tracked')}: {tracked_text}",
             ) if tracked_height > 0 else ft.Container(width=bar_width, height=0)
@@ -434,7 +428,7 @@ class StatsPage:
         # Legend
         legend = ft.Row(
             [
-                ft.Container(width=10, height=10, bgcolor=COLORS["accent"], border_radius=2),
+                ft.Container(width=10, height=10, bgcolor=COLORS["tracked"], border_radius=2),
                 ft.Text(t("tracked"), size=FONT_SIZE_SM, color=COLORS["done_text"]),
                 ft.Container(width=SPACING_MD),
                 ft.Container(width=10, height=10, bgcolor=COLORS["estimated_done"], border_radius=2),
@@ -448,7 +442,7 @@ class StatsPage:
         )
 
         # Week navigation
-        week_label = f"{week_start.strftime('%b %d')} - {week_end.strftime('%b %d, %Y')}"
+        week_label = f"{format_date(week_start, '%b %d')} – {format_date(week_end, '%b %d, %Y')}"
         is_current_week = self._week_offset == 0
 
         week_nav = ft.Row(
@@ -487,7 +481,7 @@ class StatsPage:
                 ft.Container(
                     content=ft.Row(
                         [
-                            ft.Container(width=8, height=8, bgcolor=COLORS["accent"], border_radius=2),
+                            ft.Container(width=8, height=8, bgcolor=COLORS["tracked"], border_radius=2),
                             ft.Text(f"{t('tracked')}: {seconds_to_time(total_tracked)}", size=FONT_SIZE_SM),
                         ],
                         spacing=SPACING_SM,
@@ -547,27 +541,21 @@ class StatsPage:
 
         rows = []
         for ps in project_stats:
-            time_text = seconds_to_time(ps.tracked_seconds) if ps.tracked_seconds > 0 else "0m"
+            time_text = seconds_to_time(ps.tracked_seconds)
             total_tasks = ps.tasks_completed + ps.tasks_pending
             completion_rate = (ps.tasks_completed / total_tasks * 100) if total_tasks > 0 else 0
             progress_value = completion_rate / 100
 
-            # Get project color (gray for unassigned)
-            if ps.project_id is None:
-                project_color = COLORS["unassigned"]
-            else:
-                project_color = COLORS["accent"]  # Fallback
-                for proj in self.state.projects:
-                    if proj.id == ps.project_id:
-                        project_color = proj.color
-                        break
+            project = self.state.get_project_by_id(ps.project_id)
+            project_color = project.color if project else COLORS["unassigned"]
+            project_name = project_label(project) if project else t("no_project")
 
             row = ft.Container(
                 content=ft.Column(
                     [
                         ft.Row(
                             [
-                                ft.Text(ps.project_name, weight="bold", size=FONT_SIZE_BASE, expand=True),
+                                ft.Text(project_name, weight="bold", size=FONT_SIZE_BASE, expand=True),
                                 ft.Text(time_text, size=FONT_SIZE_BASE, color=COLORS["accent"]),
                             ],
                         ),
@@ -595,15 +583,16 @@ class StatsPage:
                     ],
                     spacing=6,
                 ),
-                padding=ft.Padding.symmetric(vertical=SPACING_MD),
-                border=ft.Border.only(bottom=ft.BorderSide(1, COLORS["border"])),
+                padding=ft.Padding.only(left=8, top=SPACING_MD, bottom=SPACING_MD),
+                border=ft.Border.only(left=project_edge(project_color).left if project else None,
+                                      bottom=ft.BorderSide(1, COLORS["border"])),
             )
             rows.append(row)
 
         if not rows:
             rows.append(
                 ft.Container(
-                    content=ft.Text(t("no_project_data"), color=COLORS["done_text"]),
+                    content=ft.Text(t("no_project_data"), size=FONT_SIZE_BASE, color=COLORS["done_text"]),
                     padding=PADDING_LG,
                 )
             )

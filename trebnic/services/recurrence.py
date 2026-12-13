@@ -1,4 +1,5 @@
 import calendar
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from typing import Optional, List
 
@@ -6,14 +7,36 @@ from config import RecurrenceFrequency
 from models.entities import Task
 
 
-def _add_months(base: date, months: int) -> date:
-    """Add months to a date, handling month-end edge cases.
-    """
+@dataclass(frozen=True)
+class RecurrenceRule:
+    frequency: RecurrenceFrequency
+    interval: int = 1
+    weekdays: tuple[int, ...] = ()
+    from_completion: bool = False
+    until: Optional[date] = None
+
+    def apply(self, task: Task) -> Task:
+        if self.weekdays and self.frequency != RecurrenceFrequency.WEEKS:
+            raise ValueError("Weekdays require weekly recurrence")
+        if self.until and self.until < date.today():
+            raise ValueError("Recurrence end date cannot be in the past")
+        result = replace(task, recurrent=True, recurrence_frequency=self.frequency,
+                         recurrence_interval=self.interval, recurrence_weekdays=sorted(self.weekdays),
+                         recurrence_from_completion=self.from_completion, recurrence_end_date=self.until,
+                         recurrence_end_type="on_date" if self.until else "never")
+        set_initial_recurrence_date(result)
+        if self.until and (result.due_date is None or result.due_date > self.until):
+            raise ValueError("Recurrence ends before the first occurrence")
+        return result
+
+
+def _add_months(base: date, months: int, month_day: Optional[int]) -> date:
+    """Advance months, clamping the scheduled day."""
     total_months = base.year * 12 + base.month - 1 + months
     new_year = total_months // 12
     new_month = total_months % 12 + 1
     last_day_of_month = calendar.monthrange(new_year, new_month)[1]
-    clamped_day = min(base.day, last_day_of_month)
+    clamped_day = min(month_day or base.day, last_day_of_month)
     return date(new_year, new_month, clamped_day)
 
 
@@ -39,6 +62,7 @@ def _calculate_by_frequency(
     frequency: RecurrenceFrequency,
     interval: int,
     weekdays: List[int],
+    month_day: Optional[int] = None,
 ) -> date:
     """Calculate next date based on recurrence frequency.
     """
@@ -52,7 +76,7 @@ def _calculate_by_frequency(
         return base + timedelta(weeks=interval)
     
     if frequency == RecurrenceFrequency.MONTHS:
-        return _add_months(base, interval)
+        return _add_months(base, interval, month_day)
     
     # Fallback for unknown frequency
     return base + timedelta(weeks=1)
@@ -77,12 +101,24 @@ def calculate_next_recurrence(task: Task) -> Optional[date]:
         frequency=task.recurrence_frequency,
         interval=task.recurrence_interval,
         weekdays=task.recurrence_weekdays,
+        month_day=task.recurrence_month_day,
     )
 
     if _has_recurrence_ended(next_date, task):
         return None
 
     return next_date
+
+
+def set_initial_recurrence_date(task: Task) -> None:
+    if task.due_date is not None:
+        return
+    base = date.today() - timedelta(days=1)
+    if task.recurrence_frequency == RecurrenceFrequency.MONTHS and not task.recurrence_from_completion:
+        task.recurrence_month_day = base.day
+    next_date = calculate_next_recurrence_from_date(task, base)
+    if next_date:
+        task.due_date = next_date
 
 
 def calculate_next_recurrence_from_date(task: Task, base_date: date) -> Optional[date]:

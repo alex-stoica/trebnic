@@ -1,7 +1,8 @@
 import flet as ft
 from typing import Dict, Optional
 
-from config import NavItem
+from config import FONT_SIZE_LG, FONT_SIZE_2XL, FONT_SIZE_3XL, NavItem, color_scheme_roles
+from i18n import LANGUAGES, get_language, t
 from database import DatabaseError
 from events import event_bus
 from registry import registry, Services
@@ -30,6 +31,19 @@ from api import TrebnicAPI
 from core import ServiceContainer
 from services.claude_service import ClaudeService
 from services.chatgpt_bridge import ChatGPTBridge
+
+
+def apply_page_locale(page: ft.Page) -> None:
+    page.locale_configuration = ft.LocaleConfiguration(
+        supported_locales=[ft.Locale(code) for code in LANGUAGES],
+        current_locale=ft.Locale(get_language()),
+    )
+
+
+def apply_page_palette(page: ft.Page, scheme: str) -> None:
+    roles = color_scheme_roles(scheme)
+    page.theme.color_scheme_seed = roles.get("primary") if scheme == "petrol_gold" else None
+    page.theme.color_scheme = ft.ColorScheme(**roles)
 
 
 class AppComponents:
@@ -96,6 +110,7 @@ class AppInitializer:
         self._setup_page()
         self._init_auth()
         await self._init_services()
+        await self.components.auth_ctrl.initialize()
         self._init_navigation()
         self._init_ui_components()
         self._init_timer_controller()
@@ -112,17 +127,35 @@ class AppInitializer:
         registry.register(Services.EVENT_BUS, event_bus)
 
     def _init_auth(self) -> None:
-        """Initialize authentication controller.
-
-        Note: Auth initialization is async but we need to run it synchronously
-        during app init. The actual auth check (unlock dialog) happens after
-        the main UI is built.
-        """
+        """Create the authentication controller."""
         self.components.auth_ctrl = AuthController(self.page)
     
     def _setup_page(self) -> None:
         """Configure the Flet page settings."""
         self.page.theme_mode = ft.ThemeMode.DARK
+        field_text = ft.TextStyle(size=FONT_SIZE_LG)
+        picker_title = ft.TextStyle(size=FONT_SIZE_3XL, weight=ft.FontWeight.W_600)
+        picker_value = ft.TextStyle(size=FONT_SIZE_2XL)
+        floating_label_scale = 0.75
+        self.page.theme = ft.Theme(
+            input_decoration_theme=ft.InputDecorationTheme(
+                label_style=field_text,
+                floating_label_style=ft.TextStyle(size=FONT_SIZE_LG / floating_label_scale),
+                hint_style=field_text,
+            ),
+            text_field_theme=ft.TextFieldTheme(text_style=field_text),
+            dropdown_theme=ft.DropdownTheme(text_style=field_text),
+            date_picker_theme=ft.DatePickerTheme(
+                header_help_text_style=picker_title,
+                header_headline_text_style=picker_value,
+                weekday_text_style=field_text, day_text_style=field_text, year_text_style=field_text,
+            ),
+            time_picker_theme=ft.TimePickerTheme(
+                help_text_style=picker_title, hour_minute_text_style=picker_value,
+                time_selector_separator_text_style=picker_value,
+                dial_text_style=field_text, day_period_text_style=field_text,
+            ),
+        )
         self.page.padding = 0
     
     async def _init_services(self) -> None:
@@ -131,8 +164,10 @@ class AppInitializer:
             self.components.state = await TaskService.load_state_async()
         except (DatabaseError, ValueError) as e:
             self.components.state = TaskService.create_empty_state()
-            self.components.pending_error = f"Failed to load data: {e}"
+            self.components.pending_error = t("load_data_error").format(error=e)
  
+        apply_page_locale(self.page)
+        apply_page_palette(self.page, self.components.state.color_scheme)
         self.components.state_manager = StateManager(self.components.state)
         registry.register(Services.STATE_MANAGER, self.components.state_manager)
 
@@ -179,12 +214,6 @@ class AppInitializer:
         snack = self.components.snack
         nav_manager = self.components.nav_manager
 
-        # ProjectSidebarItem uses nav_manager.toggle_project directly
-        self.components.project_btns = {
-            p.id: ProjectSidebarItem(p, nav_manager.toggle_project)
-            for p in state.projects
-        }
-
         def open_notes() -> None:
             nav_manager.select_nav(NavItem.NOTES)
 
@@ -192,14 +221,13 @@ class AppInitializer:
             self.page, state, task_service, snack,
             on_open_notes=open_notes,
         )
+        self.components.notes_view = NotesView(
+            self.page, state, self.components.daily_notes_service, snack, nav_manager.navigate_to,
+        )
         self.components.calendar_view = CalendarView(
             self.page, state, self.components.daily_notes_service, snack,
             on_update=None,
-            on_open_notes=open_notes,
-        )
-
-        self.components.notes_view = NotesView(
-            self.page, state, self.components.daily_notes_service, snack, nav_manager.navigate_to,
+            on_open_notes=self.components.notes_view.open_editor,
         )
 
         self.components.note_editor_view = NoteEditorView(
@@ -212,7 +240,6 @@ class AppInitializer:
 
         self.components.profile_page = ProfilePage(
             self.page, state, task_service, settings_service, snack, nav_manager.navigate_to,
-            self.components.tasks_view,
         )
 
         self.components.help_page = HelpPage(
@@ -281,6 +308,10 @@ class AppInitializer:
 
     def start_notifications(self) -> None:
         """Register Android tap replay after the app subscribes."""
+        notification_service.set_lock_state_provider(
+            lambda: self.components.auth_ctrl.is_encryption_enabled
+            and not self.components.auth_ctrl.is_unlocked
+        )
         notification_service.inject_dependencies(
             page=self.page,
             async_scheduler=self.page.run_task,

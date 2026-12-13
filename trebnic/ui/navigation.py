@@ -79,6 +79,10 @@ class NavigationManager:
             # Clear any other selected projects first (only one can be selected)
             self.state.selected_projects.clear()
             self.state.selected_projects.add(project_id)
+            if (self.state.current_page != PageType.TASKS or
+                    self.state.selected_nav not in (NavItem.TODAY, NavItem.INBOX, NavItem.PROJECTS)):
+                self.state.current_page = PageType.TASKS
+                self.state.selected_nav = NavItem.PROJECTS
         if self.state.is_mobile and self._drawer:
             self.page.run_task(self.page.close_drawer)
         self.update_nav()
@@ -105,8 +109,6 @@ class NavigationManager:
         for pid, btn in self._project_btns.items():
             btn.set_selected(pid in self.state.selected_projects)
 
-        # Projects always visible, no toggle needed
- 
         if self._settings_menu and self._get_settings_items:
             self._settings_menu.items = self._get_settings_items()
  

@@ -1,19 +1,23 @@
+import asyncio
 import json
 import logging
+import tomllib
+from pathlib import Path
 import flet as ft
-from datetime import date, datetime, time
+from datetime import date, datetime
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
 from config import (
     COLORS,
+    color_scheme_roles,
     BORDER_RADIUS,
     PageType,
     PermissionResult,
-    DURATION_SLIDER_STEP,
-    DURATION_SLIDER_MIN,
-    DURATION_SLIDER_MAX,
+    FONT_SIZE_BASE,
+    FONT_SIZE_LG,
+    FONT_SIZE_SM,
     DIALOG_WIDTH_MD,
     SPACING_XS,
     SPACING_SM,
@@ -26,16 +30,31 @@ from config import (
     PADDING_XL,
     PADDING_2XL,
 )
-from models.entities import AppState
-from database import db, DatabaseError
+from models.entities import AppState, Task
+from database import BackupPasswordRequired, DatabaseError, db
+from services.auth import SETTING_ENCRYPTION_ENABLED, SETTING_FIELDS_MIGRATED
 from services.logic import TaskService
+from services.crypto import LOCKED_PLACEHOLDER
 from services.notification_service import notification_service, NotificationBackend, OverdueDigestResult
 from services.settings_service import SettingsService
-from ui.helpers import format_duration, danger_btn, SnackService
+from services.stats import stats_service
+from ui.helpers import danger_btn, seconds_to_time, SnackService
 from ui.dialogs.base import open_dialog
 from events import event_bus, AppEvent
-from i18n import set_language, t, get_language
+from i18n import LANGUAGES, format_date, get_language, set_language, t
 from ui.components.progress_card import progress_card
+
+
+def app_version_label() -> str:
+    app_dir = Path(__file__).resolve().parents[2]
+    project = app_dir.parent / "pyproject.toml"
+    if project.is_file():
+        with project.open("rb") as source:
+            metadata = tomllib.load(source)
+        return t("app_version").format(version=metadata["project"]["version"],
+                                       build=metadata["tool"]["flet"]["build_number"])
+    info = json.loads((app_dir / "_build_info.json").read_text(encoding="utf-8"))
+    return t("app_version").format(**info)
 
 
 class ProfilePage:
@@ -47,7 +66,6 @@ class ProfilePage:
         settings_service: SettingsService,
         snack: SnackService,
         navigate: Callable[[PageType], None],
-        tasks_view=None,
     ) -> None:
         self.page = page
         self.state = state
@@ -55,7 +73,7 @@ class ProfilePage:
         self.settings_service = settings_service
         self.snack = snack
         self.navigate = navigate
-        self.tasks_view = tasks_view
+        self._color_scheme_lock = asyncio.Lock()
         self._avatar_path: Optional[str] = None
         self._avatar_icon: Optional[ft.Icon] = None
         self._avatar_image: Optional[ft.Image] = None
@@ -66,10 +84,6 @@ class ProfilePage:
         """Remove file picker from page services. Call when the page is destroyed."""
         if self._file_picker in self.page.services:
             self.page.services.remove(self._file_picker)
-
-    def set_tasks_view(self, tasks_view) -> None:
-        """Set the tasks view reference (for updating pending details on save)."""
-        self.tasks_view = tasks_view
 
     def _on_avatar_click(self, e: ft.ControlEvent) -> None:
         """Open file picker to select avatar image."""
@@ -87,221 +101,153 @@ class ProfilePage:
                     self.page.update()
         self.page.run_task(_pick_avatar)
 
-    def _build_lang_en(self) -> ft.Text:
-        """Build English language option with EN code."""
-        return ft.Text("EN", size=12, weight="bold")
-
-    def _build_lang_ro(self) -> ft.Text:
-        """Build Romanian language option with RO code."""
-        return ft.Text("RO", size=12, weight="bold")
-
-    def _build_romanian_flag(self) -> ft.Container:
-        """Build a Romanian flag using colored stripes (blue, yellow, red)."""
-        flag_height = 12
-        stripe_width = 6
-        return ft.Container(
-            content=ft.Row(
-                [
-                    ft.Container(width=stripe_width, height=flag_height, bgcolor="#002B7F"),  # Blue
-                    ft.Container(width=stripe_width, height=flag_height, bgcolor="#FCD116"),  # Yellow
-                    ft.Container(width=stripe_width, height=flag_height, bgcolor="#CE1126"),  # Red
-                ],
-                spacing=0,
-            ),
-            border_radius=2,
-            clip_behavior=ft.ClipBehavior.HARD_EDGE,
-        )
-
     def _build_language_toggle(self) -> ft.Container:
-        """Build a pill-style language toggle: Globe > GB > RO > Romanian flag."""
-        # Store refs for dynamic updates
-        en_container: ft.Container = None
-        ro_container: ft.Container = None
+        buttons = {}
 
-        def update_toggle_state() -> None:
-            is_en = self.state.language == "en"
-            en_container.bgcolor = COLORS["accent"] if is_en else "transparent"
-            ro_container.bgcolor = COLORS["accent"] if not is_en else "transparent"
-
-        def _apply_language(lang: str) -> None:
-            self.state.language = lang
-            set_language(lang)
-            update_toggle_state()
+        def select(language: str) -> None:
+            if get_language() == language:
+                return
+            self.state.language = language
+            set_language(language)
+            for key, button in buttons.items():
+                button.bgcolor = COLORS["accent"] if key == language else "transparent"
+                button.content.controls[1].color = COLORS["on_accent"] if key == language else None
             event_bus.emit(AppEvent.LANGUAGE_CHANGED)
-            self.page.update()
 
-            async def _persist() -> None:
+            async def persist() -> None:
                 try:
-                    await db.set_setting("language", lang)
+                    await db.set_setting("language", language)
                 except DatabaseError as ex:
                     self.snack.show(f"{t('failed')}: {ex}", COLORS["danger"])
-            self.page.run_task(_persist)
+            self.page.run_task(persist)
 
-        def select_en(e: ft.ControlEvent) -> None:
-            if get_language() == "en":
-                return
-            _apply_language("en")
-
-        def select_ro(e: ft.ControlEvent) -> None:
-            if get_language() == "ro":
-                return
-            _apply_language("ro")
-
-        is_en = self.state.language == "en"
-
-        # English: Globe icon + GB text
-        en_container = ft.Container(
-            content=ft.Row(
-                [
-                    ft.Icon(ft.Icons.LANGUAGE, size=16, color=COLORS["white"]),
-                    self._build_lang_en(),
-                ],
-                spacing=SPACING_SM,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            padding=ft.Padding.symmetric(horizontal=PADDING_MD, vertical=PADDING_SM),
-            border_radius=12,
-            bgcolor=COLORS["accent"] if is_en else "transparent",
-            on_click=select_en,
-            ink=True,
-        )
-
-        # Romanian: RO text + Romanian flag
-        ro_container = ft.Container(
-            content=ft.Row(
-                [
-                    self._build_lang_ro(),
-                    self._build_romanian_flag(),
-                ],
-                spacing=SPACING_SM,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            padding=ft.Padding.symmetric(horizontal=PADDING_MD, vertical=PADDING_SM),
-            border_radius=12,
-            bgcolor=COLORS["accent"] if not is_en else "transparent",
-            on_click=select_ro,
-            ink=True,
-        )
-
+        flags = Path(__file__).resolve().parents[1] / "flags"
+        for language, country in (("en", "gb"), ("ro", "ro")):
+            option = LANGUAGES[language]
+            buttons[language] = ft.Container(
+                content=ft.Row([
+                    ft.Image(src=(flags / f"{country}.png").read_bytes(), width=22, height=15,
+                             fit=ft.BoxFit.CONTAIN, exclude_from_semantics=True),
+                    ft.Text(option["code"], size=12, weight="bold",
+                            color=COLORS["on_accent"] if get_language() == language else None),
+                ], spacing=SPACING_SM, tight=True),
+                tooltip=option["name"],
+                padding=ft.Padding.symmetric(horizontal=PADDING_MD, vertical=PADDING_LG),
+                border_radius=12, ink=True,
+                bgcolor=COLORS["accent"] if get_language() == language else "transparent",
+                on_click=lambda e, lang=language: select(lang),
+            )
         return ft.Container(
-            content=ft.Row(
-                [en_container, ro_container],
-                spacing=SPACING_XS,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            bgcolor=COLORS["input_bg"],
-            border_radius=16,
-            padding=3,
+            content=ft.Row(list(buttons.values()), spacing=SPACING_XS, tight=True),
+            bgcolor=COLORS["input_bg"], border_radius=16, padding=2,
         )
 
     def _export_data(self, e: ft.ControlEvent) -> None:
         """Export all app data to a JSON file."""
         async def _do_export() -> None:
-            data = await db.export_all()
-            json_data = json.dumps(data, indent=2, ensure_ascii=False)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"trebnic_backup_{timestamp}.json"
-
-            result = await self._file_picker.save_file(
-                dialog_title=t("export_data"),
-                file_name=filename,
-                file_type=ft.FilePickerFileType.CUSTOM,
-                allowed_extensions=["json"],
-                src_bytes=json_data.encode("utf-8"),
-            )
-            if result:
-                try:
+            try:
+                data = await db.export_all()
+                settings = data["settings"]
+                if settings.get(SETTING_ENCRYPTION_ENABLED) and not settings.get(SETTING_FIELDS_MIGRATED):
+                    self.snack.show(t("notif_unlock_first"), COLORS["danger"])
+                    return
+                result = await self._file_picker.save_file(
+                    dialog_title=t("export_data"),
+                    file_name=f"trebnic_backup_{datetime.now():%Y%m%d_%H%M%S}.json",
+                    file_type=ft.FilePickerFileType.CUSTOM, allowed_extensions=["json"],
+                    src_bytes=json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"),
+                )
+                if result:
                     self.snack.show(f"{t('exported_to')} {result}")
-                except OSError as ex:
-                    self.snack.show(f"{t('export_failed')}: {ex}", COLORS["danger"])
+            except (DatabaseError, OSError, ValueError, RuntimeError):
+                self.snack.show(t("export_failed"), COLORS["danger"])
 
         self.page.run_task(_do_export)
 
     def _import_data(self, e: ft.ControlEvent) -> None:
         """Import app data from a JSON backup file."""
         async def _do_import() -> None:
-            files = await self._file_picker.pick_files(
-                allowed_extensions=["json"],
-                dialog_title=t("import_data"),
-            )
-            if not files:
-                return
-
-            file_path = files[0].path
             try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.loads(f.read())
-            except (OSError, json.JSONDecodeError) as ex:
-                self.snack.show(f"{t('import_failed')}: {ex}", COLORS["danger"])
+                files = await self._file_picker.pick_files(
+                    file_type=ft.FilePickerFileType.CUSTOM, allowed_extensions=["json"],
+                    dialog_title=t("import_data"), with_data=True,
+                )
+                if not files:
+                    return
+                data = json.loads(files[0].bytes or b"")
+                db.validate_backup_shape(data, allow_legacy=True)
+            except (OSError, RuntimeError, ValueError):
+                self.snack.show(t("backup_invalid"), COLORS["danger"])
                 return
 
-            def confirm_import(ce: ft.ControlEvent) -> None:
-                async def _run_import() -> None:
-                    try:
-                        await db.import_all(
-                            projects=data.get("projects", []),
-                            tasks=data.get("tasks", []),
-                            time_entries=data.get("time_entries", []),
-                            daily_notes=data.get("daily_notes", []),
-                            settings=data.get("settings", {}),
-                        )
-                        await self.task_service.reload_state_async()
-                        close()
-                        event_bus.emit(AppEvent.DATA_RESET)
-                        self.snack.show(t("import_success"))
-                    except DatabaseError as ex:
-                        close()
-                        self.snack.show(f"{t('import_failed')}: {ex}", COLORS["danger"])
-                self.page.run_task(_run_import)
+            password = ft.TextField(label=t("backup_password"), password=True,
+                                    can_reveal_password=True, visible=False)
+            protection = ft.Text(t("backup_restore_protection"), size=FONT_SIZE_SM, visible=False)
 
+            async def confirm_import(ce: ft.ControlEvent) -> None:
+                if confirm.disabled:
+                    return
+                confirm.disabled = cancel.disabled = True
+                self.page.update()
+                try:
+                    await db.import_all(
+                        projects=data["projects"], tasks=data["tasks"],
+                        time_entries=data.get("time_entries", []), daily_notes=data.get("daily_notes", []),
+                        settings=data.get("settings", {}), stored_fields=db.backup_uses_stored_fields(data),
+                        backup_password=password.value or None,
+                    )
+                    await self.task_service.reload_state_async()
+                except BackupPasswordRequired:
+                    if password.visible:
+                        password.error = t("incorrect_password" if password.value else "please_enter_password")
+                    password.value = ""
+                    password.visible = protection.visible = True
+                    confirm.disabled = cancel.disabled = False
+                    self.page.update()
+                    return
+                except DatabaseError:
+                    close()
+                    self.snack.show(t("import_failed"), COLORS["danger"])
+                    return
+                close()
+                event_bus.emit(AppEvent.DATA_RESET)
+                self.snack.show(t("import_success"))
+
+            confirm = danger_btn(t("import_data"), confirm_import)
+            cancel = ft.TextButton(t("cancel"), on_click=lambda _: close())
             _, close = open_dialog(
                 self.page,
                 t("import_confirm_title"),
                 ft.Container(
                     width=DIALOG_WIDTH_MD,
-                    content=ft.Text(t("import_confirm_body"), text_align=ft.TextAlign.CENTER),
+                    content=ft.Column([ft.Text(t("import_confirm_body")), password, protection],
+                                      tight=True, scroll=ft.ScrollMode.AUTO),
                 ),
-                lambda c: [
-                    ft.TextButton(t("cancel"), on_click=c),
-                    danger_btn(t("import_data"), confirm_import),
-                ],
+                lambda _: [cancel, confirm],
             )
 
         self.page.run_task(_do_import)
 
     def _build_data_management_section(self) -> ft.Container:
-        """Build the data management section with export and import buttons."""
+        def action(label: str, description: str, icon, callback) -> ft.ListTile:
+            return ft.ListTile(
+                leading=ft.Icon(icon, color=COLORS["accent"], size=22),
+                title=ft.Text(t(label), size=FONT_SIZE_LG, weight=ft.FontWeight.W_600),
+                subtitle=ft.Text(t(description), size=12, color=COLORS["done_text"]),
+                trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT, size=18),
+                content_padding=ft.Padding.symmetric(horizontal=0, vertical=PADDING_SM),
+                min_leading_width=24, horizontal_spacing=SPACING_LG,
+                on_click=callback,
+            )
+
         return ft.Container(
-            content=ft.Column(
-                [
-                    ft.Text(t("data_management"), weight="bold", size=16),
-                    ft.Divider(height=SPACING_LG, color=COLORS["border"]),
-                    ft.Row(
-                        [
-                            ft.Button(
-                                t("export_data"),
-                                icon=ft.Icons.FILE_DOWNLOAD,
-                                on_click=self._export_data,
-                                bgcolor=COLORS["accent"],
-                                color=COLORS["bg"],
-                            ),
-                            ft.Button(
-                                t("import_data"),
-                                icon=ft.Icons.FILE_UPLOAD,
-                                on_click=self._import_data,
-                                bgcolor=COLORS["card"],
-                                color=COLORS["white"],
-                            ),
-                        ],
-                        spacing=SPACING_LG,
-                        wrap=True,
-                    ),
-                ],
-                spacing=SPACING_MD,
-            ),
-            bgcolor=COLORS["card"],
-            padding=PADDING_2XL,
-            border_radius=BORDER_RADIUS,
+            content=ft.Column([
+                ft.Text(t("data_management"), weight="bold", size=16),
+                action("export_data", "backup_export_hint", ft.Icons.FILE_DOWNLOAD_OUTLINED, self._export_data),
+                ft.Divider(height=1, color=COLORS["border"]),
+                action("import_data", "backup_import_hint", ft.Icons.FILE_UPLOAD_OUTLINED, self._import_data),
+            ], spacing=SPACING_SM),
+            bgcolor=COLORS["card"], padding=PADDING_2XL, border_radius=BORDER_RADIUS,
         )
 
     def _open_reset_dialog(self, e: ft.ControlEvent) -> None:
@@ -316,6 +262,8 @@ class ProfilePage:
 
         confirm_field = ft.TextField(
             hint_text=t("type_reset_to_confirm").format(keyword=keyword),
+            text_size=FONT_SIZE_BASE,
+            hint_style=ft.TextStyle(size=FONT_SIZE_BASE),
             border_color=COLORS["border"],
             bgcolor=COLORS["input_bg"],
             border_radius=BORDER_RADIUS,
@@ -348,12 +296,14 @@ class ProfilePage:
                     ),
                     ft.Text(
                         t("cannot_be_undone"),
+                        size=FONT_SIZE_LG,
                         weight="bold",
                         color=COLORS["danger"],
                         text_align=ft.TextAlign.CENTER,
                     ),
                     ft.Text(
                         t("all_data_deleted"),
+                        size=FONT_SIZE_BASE,
                         text_align=ft.TextAlign.CENTER,
                         color=COLORS["done_text"],
                     ),
@@ -374,46 +324,47 @@ class ProfilePage:
             ],
         )
 
+    async def _save_color_scheme(self, scheme: str) -> None:
+        async with self._color_scheme_lock:
+            if self.state.color_scheme != scheme:
+                await db.set_setting("color_scheme", scheme)
+                self.state.color_scheme = scheme
+                event_bus.emit(AppEvent.COLOR_SCHEME_CHANGED, scheme)
+
+    def _build_color_scheme_picker(self, on_change) -> ft.SegmentedButton:
+        return ft.SegmentedButton(
+            segments=[
+                ft.Segment(value="classic", label=t("scheme_classic")),
+                ft.Segment(value="petrol_gold", label=t("scheme_petrol_gold")),
+            ],
+            selected=[self.state.color_scheme], on_change=on_change,
+            style=ft.ButtonStyle(
+                color={ft.ControlState.SELECTED: COLORS["bg"], ft.ControlState.DEFAULT: COLORS["white"]},
+                bgcolor={ft.ControlState.SELECTED: COLORS["accent"], ft.ControlState.DEFAULT: COLORS["input_bg"]},
+                padding=ft.Padding.symmetric(horizontal=PADDING_MD),
+                text_style=ft.TextStyle(size=FONT_SIZE_BASE),
+            ),
+        )
+
     def _build_preferences_section(self) -> ft.Container:
-        """Build the preferences section with estimated time and notifications.
+        """Persist preferences when they change."""
+        switches = []
 
-        Every control auto-persists on change. There is no Save button — the page
-        behaves like a real Android settings screen so users never lose changes
-        by tapping back. The slider persists on release (on_change_end) to avoid
-        a DB write per drag tick.
-        """
-        duration_label = ft.Text(
-            format_duration(self.state.default_estimated_minutes),
-            size=14,
-            weight="bold",
-        )
+        def display_scheme() -> None:
+            scheme_picker.selected = [self.state.color_scheme]
+            accent = color_scheme_roles(self.state.color_scheme)["primary_fixed"]
+            for switch in switches:
+                switch.active_color = accent
+            self.page.update()
 
-        def on_slider(e: ft.ControlEvent) -> None:
-            duration_label.value = format_duration(int(e.control.value) * DURATION_SLIDER_STEP)
-            duration_label.update()
+        async def change_scheme(e: ft.ControlEvent) -> None:
+            try:
+                await self._save_color_scheme(e.data[0])
+            except DatabaseError as ex:
+                self.snack.show(f"{t('failed')}: {ex}", COLORS["danger"])
+            display_scheme()
 
-        def on_slider_end(e: ft.ControlEvent) -> None:
-            new_value = int(e.control.value) * DURATION_SLIDER_STEP
-            self.state.default_estimated_minutes = new_value
-            if self.tasks_view:
-                self.tasks_view.pending_details["estimated_minutes"] = 0
-                self.tasks_view._details_text.value = t("add_details")
-
-            async def _do() -> None:
-                try:
-                    await db.set_setting("default_estimated_minutes", new_value)
-                except DatabaseError as ex:
-                    self.snack.show(f"{t('failed')}: {ex}", COLORS["danger"])
-            self.page.run_task(_do)
-
-        slider = ft.Slider(
-            min=DURATION_SLIDER_MIN,
-            max=DURATION_SLIDER_MAX,
-            divisions=DURATION_SLIDER_MAX - DURATION_SLIDER_MIN,
-            value=self.state.default_estimated_minutes // DURATION_SLIDER_STEP,
-            on_change=on_slider,
-            on_change_end=on_slider_end,
-        )
+        scheme_picker = self._build_color_scheme_picker(change_scheme)
 
         def on_email_change(e: ft.ControlEvent) -> None:
             self.state.email_weekly_stats = e.control.value
@@ -428,12 +379,11 @@ class ProfilePage:
         email_cb = ft.Checkbox(
             value=self.state.email_weekly_stats,
             label=t("email_weekly_stats"),
+            label_style=ft.TextStyle(size=FONT_SIZE_LG),
             on_change=on_email_change,
         )
 
-        # Notification settings — auto-persist on change so the master toggle and
-        # sub-switches don't silently drop their value when the user navigates away.
-        notification_sub_controls = ft.Column(spacing=SPACING_MD)
+        notification_sub_controls = ft.Column(spacing=SPACING_SM)
 
         def _persist(db_key: str, value: object) -> None:
             async def _do() -> None:
@@ -473,7 +423,7 @@ class ProfilePage:
         def on_send_overdue_now(e: ft.ControlEvent) -> None:
             backend = notification_service.backend
             if backend == NotificationBackend.NONE:
-                self.snack.show(f"{t('test_notification_unavailable')} (backend: none)", COLORS["danger"])
+                self.snack.show(t("test_notification_unavailable"), COLORS["danger"])
                 return
 
             async def _send() -> None:
@@ -484,84 +434,83 @@ class ProfilePage:
                     else:
                         self.snack.show(t(result.value))
                 except (OSError, RuntimeError, ValueError) as ex:
-                    self.snack.show(f"Error: {ex}", COLORS["danger"])
+                    self.snack.show(t("error_generic").format(error=ex), COLORS["danger"])
             self.page.run_task(_send)
 
-        notifications_switch = ft.Switch(
-            value=self.state.notifications_enabled,
-            on_change=on_notifications_toggle,
-        )
+        def time_button(time_key: str, label: str) -> ft.TextButton:
+            def change_time(e: ft.ControlEvent) -> None:
+                selected = e.control.value
+                if selected is None:
+                    return
+                setattr(self.state, time_key, selected)
+                button.content = selected.strftime("%H:%M")
+                self.page.update()
+                _persist(time_key, button.content)
 
-        # Hour options for digest time pickers (06:00 - 22:00)
-        hour_options = [ft.dropdown.Option(key=str(h), text=f"{h:02d}:00") for h in range(6, 23)]
+            def pick_time(e: ft.ControlEvent) -> None:
+                self.page.show_dialog(ft.TimePicker(
+                    value=getattr(self.state, time_key),
+                    hour_format=ft.TimePickerHourFormat.H24,
+                    help_text=label, cancel_text=t("cancel"), confirm_text=t("save"),
+                    on_change=change_time,
+                ))
 
-        def _make_digest_row(
-            label_key: str, desc_key: str, enabled: bool, current_time: time,
-            enabled_key: str, time_key: str,
-        ) -> tuple:
-            # DB key and AppState attribute name are intentionally the same here.
-            def on_switch_change(e: ft.ControlEvent) -> None:
+            button = ft.TextButton(
+                getattr(self.state, time_key).strftime("%H:%M"), tooltip=label, on_click=pick_time,
+                style=ft.ButtonStyle(
+                    color=COLORS["accent"], bgcolor=COLORS["card_hover"],
+                    text_style=ft.TextStyle(size=FONT_SIZE_BASE),
+                    padding=ft.Padding.symmetric(horizontal=PADDING_MD),
+                ),
+            )
+            return button
+
+        def preference_row(label_key: str, enabled_key: str, *, time_key: str = "",
+                           on_toggle=None) -> ft.Row:
+            label = t(label_key)
+            captions = ft.Column([ft.Text(label, size=FONT_SIZE_LG)], spacing=SPACING_XS, expand=True)
+            controls = [captions]
+
+            def change_enabled(e: ft.ControlEvent) -> None:
                 setattr(self.state, enabled_key, e.control.value)
                 _persist(enabled_key, e.control.value)
 
-            def on_time_change(e: ft.ControlEvent) -> None:
-                new_time = time(int(e.control.value), 0)
-                setattr(self.state, time_key, new_time)
-                _persist(time_key, new_time.strftime("%H:%M"))
+            if time_key:
+                captions.controls.append(ft.Text(t(f"{label_key}_desc"), size=11, color=COLORS["done_text"]))
 
-            switch = ft.Switch(value=enabled, on_change=on_switch_change)
-            dropdown = ft.Dropdown(
-                options=hour_options,
-                value=str(current_time.hour),
-                width=100,
-                dense=True,
-                content_padding=ft.Padding.symmetric(horizontal=PADDING_MD, vertical=PADDING_SM),
-                on_select=on_time_change,
-            )
-            row = ft.Row(
-                [
-                    ft.Column(
-                        [
-                            ft.Text(t(label_key), size=13),
-                            ft.Text(t(desc_key), size=11, color=COLORS["done_text"]),
-                        ],
-                        spacing=SPACING_XS,
-                        expand=True,
-                    ),
-                    switch,
-                    dropdown,
-                ],
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            )
-            return row, switch, dropdown
+                controls.append(time_button(time_key, label))
 
-        digest_row, digest_switch, digest_dropdown = _make_digest_row(
-            "daily_digest", "daily_digest_desc",
-            self.state.daily_digest_enabled, self.state.daily_digest_time,
-            "daily_digest_enabled", "daily_digest_time",
-        )
-        preview_row, preview_switch, preview_dropdown = _make_digest_row(
-            "evening_preview", "evening_preview_desc",
-            self.state.evening_preview_enabled, self.state.evening_preview_time,
-            "evening_preview_enabled", "evening_preview_time",
-        )
-        overdue_row, overdue_switch, overdue_dropdown = _make_digest_row(
-            "overdue_nudge", "overdue_nudge_desc",
-            self.state.overdue_nudge_enabled, self.state.overdue_nudge_time,
-            "overdue_nudge_enabled", "overdue_nudge_time",
-        )
-        task_nudges_row, task_nudges_switch, task_nudges_dropdown = _make_digest_row(
-            "task_nudges", "task_nudges_desc",
-            self.state.task_nudges_enabled, self.state.task_nudge_time,
-            "task_nudges_enabled", "task_nudge_time",
-        )
+            switch = ft.Switch(
+                value=getattr(self.state, enabled_key), tooltip=label,
+                active_color=color_scheme_roles(self.state.color_scheme)["primary_fixed"],
+                on_change=on_toggle or change_enabled,
+            )
+            switches.append(switch)
+            controls.append(ft.Container(
+                theme_mode=ft.ThemeMode.DARK,
+                dark_theme=ft.Theme(use_material3=False),
+                content=switch,
+            ))
+            return ft.Row(controls, spacing=SPACING_SM, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+        sleep_times = ft.Column([
+            ft.Row([ft.Text(t(key), size=FONT_SIZE_BASE, expand=True), time_button(key, t(key))])
+            for key in ("quiet_hours_start", "quiet_hours_end")
+        ], visible=self.state.quiet_hours_enabled, spacing=SPACING_XS)
+
+        def toggle_sleep_hours(e: ft.ControlEvent) -> None:
+            self.state.quiet_hours_enabled = sleep_times.visible = e.control.value
+            self.page.update()
+            _persist("quiet_hours_enabled", e.control.value)
 
         notification_sub_controls.controls = [
-            task_nudges_row,
-            digest_row,
-            preview_row,
-            overdue_row,
-            ft.Divider(height=SPACING_SM, color="transparent"),
+            preference_row("quiet_hours_enabled", "quiet_hours_enabled", on_toggle=toggle_sleep_hours),
+            sleep_times,
+            preference_row("task_nudges", "task_nudges_enabled", time_key="task_nudge_time"),
+            preference_row("reading_suggestions", "reading_suggestions_enabled"),
+            preference_row("daily_digest", "daily_digest_enabled", time_key="daily_digest_time"),
+            preference_row("evening_preview", "evening_preview_enabled", time_key="evening_preview_time"),
+            preference_row("overdue_nudge", "overdue_nudge_enabled", time_key="overdue_nudge_time"),
             ft.TextButton(
                 t("send_overdue_digest_now"),
                 icon=ft.Icons.NOTIFICATIONS_ACTIVE,
@@ -571,14 +520,9 @@ class ProfilePage:
         notification_sub_controls.visible = self.state.notifications_enabled
 
         def reset_defaults(e: ft.ControlEvent) -> None:
-            slider.value = 15 // DURATION_SLIDER_STEP
-            duration_label.value = format_duration(15)
             email_cb.value = False
             self.state.default_estimated_minutes = 15
             self.state.email_weekly_stats = False
-            if self.tasks_view:
-                self.tasks_view.pending_details["estimated_minutes"] = 0
-                self.tasks_view._details_text.value = t("add_details")
             if get_language() != "en":
                 self.state.language = "en"
                 set_language("en")
@@ -587,6 +531,8 @@ class ProfilePage:
 
             async def _persist_reset() -> None:
                 try:
+                    await self._save_color_scheme("classic")
+                    display_scheme()
                     await db.set_setting("default_estimated_minutes", 15)
                     await db.set_setting("email_weekly_stats", False)
                     await db.set_setting("language", self.state.language)
@@ -598,27 +544,13 @@ class ProfilePage:
             content=ft.Column(
                 [
                     ft.Text(t("preferences"), weight="bold", size=16),
-                    ft.Divider(height=SPACING_LG, color=COLORS["border"]),
-                    ft.Text(t("details_estimate_hint"), size=13, color=COLORS["done_text"]),
-                    ft.Divider(height=SPACING_LG, color="transparent"),
-                    ft.Text(t("notifications"), size=13),
+                    ft.Divider(height=SPACING_SM, color=COLORS["border"]),
+                    ft.Row([ft.Text(t("color_scheme"), size=FONT_SIZE_LG), scheme_picker],
+                           spacing=SPACING_MD, run_spacing=SPACING_XS, wrap=True),
                     email_cb,
-                    ft.Divider(height=SPACING_LG, color="transparent"),
-                    ft.Row(
-                        [
-                            ft.Row(
-                                [
-                                    ft.Icon(ft.Icons.NOTIFICATIONS, size=18),
-                                    ft.Text(t("notifications_enabled"), size=13),
-                                ],
-                                spacing=SPACING_MD,
-                            ),
-                            notifications_switch,
-                        ],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    ),
+                    preference_row("notifications_enabled", "notifications_enabled", on_toggle=on_notifications_toggle),
                     notification_sub_controls,
-                    ft.Divider(height=SPACING_LG, color="transparent"),
+                    ft.Divider(height=SPACING_SM, color=COLORS["border"]),
                     ft.Row(
                         [
                             ft.TextButton(
@@ -637,17 +569,47 @@ class ProfilePage:
             border_radius=BORDER_RADIUS,
         )
 
-    def build(self) -> ft.Column:
-        most_active = None
-        if self.state.projects:
-            most_active = max(
-                self.state.projects,
-                key=lambda p: len([
-                    task for task in self.state.done_tasks if task.project_id == p.id
-                ]),
-                default=None,
-            )
+    def _project_time_summary(self) -> str:
+        project_ids = {project.id for project in self.state.projects}
+        stats = [row for row in stats_service.calculate_project_stats(
+            self.state.tasks, self.state.done_tasks, self.state.projects
+        ) if row.project_id in project_ids]
+        highest = max((row.tracked_seconds for row in stats), default=0)
+        if highest <= 0:
+            return t("profile_no_project_time")
+        leaders = sorted(
+            (t("encrypted") if row.project_name == LOCKED_PLACEHOLDER else row.project_name
+             for row in stats if row.tracked_seconds == highest), key=str.casefold,
+        )
+        duration = seconds_to_time(highest)
+        if len(leaders) == 1:
+            return f"{leaders[0]} · {duration}"
+        return t("profile_tied_time").format(projects=", ".join(leaders), duration=duration)
 
+    def _show_completions(self, completed: list[Task]) -> None:
+        projects = {p.id: p.name for p in self.state.projects}
+        rows = []
+        def completion_order(item: Task) -> tuple[float, int]:
+            return (item.completed_at.timestamp() if item.completed_at else float("-inf"), item.id or 0)
+
+        for task in sorted(completed, key=completion_order, reverse=True):
+            project = projects.get(task.project_id, t("unassigned"))
+            locked = project == LOCKED_PLACEHOLDER
+            title = t("encrypted") if locked or task.title == LOCKED_PLACEHOLDER else task.title
+            when = format_date(task.completed_at, "%b %d, %Y") if task.completed_at else t("missing_completion_date")
+            rows.append(ft.ListTile(
+                title=ft.Text(title, size=FONT_SIZE_LG),
+                subtitle=ft.Text(f"{when} · {t('encrypted') if locked else project}", size=FONT_SIZE_BASE),
+            ))
+        open_dialog(
+            self.page, f"{t('tasks_completed')} ({len(rows)})",
+            ft.Container(width=DIALOG_WIDTH_MD, height=min(560, (self.page.height or 640) * 0.6),
+                         content=ft.ListView(controls=rows)),
+            lambda close: [ft.TextButton(t("close"), on_click=close)],
+        )
+
+    def build(self) -> ft.Column:
+        completed = [task for task in self.state.done_tasks if not task.is_failed]
         back_btn = ft.IconButton(
             ft.Icons.ARROW_BACK,
             on_click=lambda e: self.navigate(PageType.TASKS),
@@ -692,6 +654,7 @@ class ProfilePage:
                         border_radius=32,
                     ),
                     ft.Text(t("user"), size=18, weight="bold"),
+                    ft.Text(app_version_label(), size=FONT_SIZE_SM, color=COLORS["done_text"]),
                     ft.Text(
                         t("tap_photo_to_change"),
                         size=11,
@@ -713,7 +676,7 @@ class ProfilePage:
                         [
                             ft.Text(t("account_age"), weight="bold", size=13),
                             ft.Text(
-                                f"{t('since')} {(self.state.account_created or date.today()).strftime('%b %d, %Y')}",
+                                f"{t('since')} {format_date(self.state.account_created or date.today(), '%b %d, %Y')}",
                                 color=COLORS["done_text"],
                                 size=12,
                             ),
@@ -737,7 +700,7 @@ class ProfilePage:
                         [
                             ft.Text(t("tasks_completed"), weight="bold", size=13),
                             ft.Text(
-                                f"{sum(not task.is_failed for task in self.state.done_tasks)} {t('total')}",
+                                str(len(completed)),
                                 color=COLORS["done_text"],
                                 size=12,
                             ),
@@ -751,9 +714,12 @@ class ProfilePage:
             bgcolor=COLORS["card"],
             padding=PADDING_XL,
             border_radius=BORDER_RADIUS,
+            on_click=(lambda _: self._show_completions(completed)) if completed else None,
+            ink=bool(completed),
         )
 
-        most_active_name = most_active.name if most_active else t("none")
+        if completed:
+            tasks_completed_card.content.controls.append(ft.Icon(ft.Icons.CHEVRON_RIGHT, size=18))
         most_active_card = ft.Container(
             content=ft.Row(
                 [
@@ -762,7 +728,7 @@ class ProfilePage:
                         [
                             ft.Text(t("most_active_project"), weight="bold", size=13),
                             ft.Text(
-                                most_active_name,
+                                self._project_time_summary(),
                                 color=COLORS["done_text"],
                                 size=12,
                             ),

@@ -25,20 +25,26 @@ def make_service(services, monkeypatch):
     return svc
 
 
-async def test_connect_closes_only_after_success():
+@pytest.mark.parametrize(("language", "caption", "error"), [
+    ("en", "ChatGPT connection", "Could not connect"),
+    ("ro", "Conexiune ChatGPT", "Conectarea a eșuat"),
+])
+async def test_connect_closes_only_after_success(monkeypatch, language, caption, error):
+    monkeypatch.setattr("i18n._current_language", language)
     bridge = ChatGPTBridge.__new__(ChatGPTBridge)
     bridge.page = Mock()
-    bridge.url, bridge.token, bridge.status = "", "", "Disconnected"
+    bridge.url, bridge.token, bridge.status = "", "", "bridge_disconnected"
     bridge.start = AsyncMock()
     bridge.show()
     dialog = bridge.page.show_dialog.call_args.args[0]
+    assert dialog.title.value == caption
     await dialog.actions[1].on_click(None)
     bridge.page.pop_dialog.assert_called_once()
     bridge.page.pop_dialog.reset_mock()
     bridge.start.side_effect = ValueError("unavailable")
     await dialog.actions[1].on_click(None)
     bridge.page.pop_dialog.assert_not_called()
-    assert "Could not connect" in dialog.content.controls[-1].value
+    assert dialog.content.controls[-1].value.startswith(error)
 
 
 def test_ten_hours_from_digest_without_crossing_into_tomorrow():
@@ -165,9 +171,8 @@ async def test_action_opens_dialog_without_completing(services, monkeypatch, act
     monkeypatch.setattr(app.notification_service, "_is_app_locked", lambda: False)
     view = SimpleNamespace(page=Mock(), nav_manager=Mock(), service=services.task,
                            state=services.state, snack=Mock())
-    app.TrebnicApp._on_notification_tapped(view, {
-        "action_id": action, "task_id": task.id, "payload": app.notification_service._action_fields(task)})
-    await view.page.run_task.call_args.args[0]()
+    await app.TrebnicApp._on_notification_tapped(view, {
+        "action_id": action, "task_id": task.id, "payload": {"data_generation": db.data_generation}})
     emitted.assert_called_once_with(event,
                                    services.state.get_task_by_id(task.id))
     assert not (await db.load_task_by_id(task.id))["is_done"]

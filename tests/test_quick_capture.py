@@ -4,7 +4,8 @@ from unittest.mock import Mock, AsyncMock
 import flet as ft
 import pytest
 
-from config import NavItem, TaskFilter
+from config import NavItem, PageType, TaskFilter
+from ui.components.project_controls import SelectedProject
 from events import event_bus
 from formatters import TimeFormatter
 from models.entities import AppState, Task, Project
@@ -53,6 +54,27 @@ def test_upcoming_capture_does_not_invent_a_due_date(view):
     assert view.pending_details["estimated_minutes"] == 0
 
 
+@pytest.mark.parametrize("nav", [NavItem.INBOX, NavItem.TODAY, NavItem.PROJECTS])
+@pytest.mark.parametrize("mobile", [True, False])
+@pytest.mark.parametrize("active_tab", ["today", "next"])
+def test_project_filter_is_visible_and_removable_on_each_tab(view, active_tab, nav, mobile):
+    view.state.selected_nav = nav
+    view.state.is_mobile = mobile
+    view.state.selected_projects = {view.state.projects[0].id}
+    view._on_filter_change(active_tab)
+    view.build()
+    assert view._section_header.visible and view._project_filters.visible
+    assert view._filter_toggle.controls == [view._today_chip, view._next_chip]
+    assert view._filter_row.visible == (nav == NavItem.TODAY)
+    selected, = view._project_filters.controls
+    assert isinstance(selected, SelectedProject)
+    assert selected.controls[1].value == view.state.projects[0].name
+    selected.controls[-1].on_click(None)
+    assert not view.state.selected_projects
+    assert not view._project_filters.visible and view.state.selected_nav == nav
+    assert view.state.task_filter.value == active_tab
+
+
 def test_typing_keeps_input_row_full_width(view):
     controls = view.build().controls
     assert controls[0].controls == [view.task_input, view.submit_btn]
@@ -66,10 +88,10 @@ def test_typing_keeps_input_row_full_width(view):
 async def test_empty_done_section_is_hidden_and_filter_can_be_cleared(view):
     view.state.selected_projects = {"work"}
     await view._refresh_async()
-    assert "Work" in view._section_label.value
-    assert view._clear_filter_button.visible
+    selected, = view._project_filters.controls
+    assert selected.controls[1].value == "Work"
     assert not view._done_section.visible
-    view._clear_project_filter()
+    selected.controls[-1].on_click(None)
     assert not view.state.selected_projects
 
 
@@ -78,6 +100,17 @@ def test_navigation_drops_hidden_project_filter(view):
     nav = NavigationManager(view.page,view.state)
     nav.select_nav(NavItem.TODAY)
     assert not view.state.selected_projects
+
+
+@pytest.mark.parametrize(("nav", "page"), [
+    (NavItem.CALENDAR, PageType.TASKS), (NavItem.NOTES, PageType.NOTES),
+    (NavItem.UNASSIGNED, PageType.TASKS), (NavItem.TODAY, PageType.STATS),
+])
+def test_project_opens_task_list_from_views_that_cannot_filter(view, nav, page):
+    view.state.selected_nav, view.state.current_page = nav, page
+    NavigationManager(view.page, view.state).toggle_project("work")
+    assert (view.state.selected_nav, view.state.current_page) == (NavItem.PROJECTS, PageType.TASKS)
+    assert view.state.selected_projects == {"work"}
 
 
 def test_mobile_task_keeps_direct_play_and_project_assignment(view):

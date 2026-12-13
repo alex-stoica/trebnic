@@ -23,6 +23,7 @@ from config import (
     BORDER_RADIUS,
     BORDER_RADIUS_MD,
     COLORS,
+    FONT_SIZE_BASE,
     FONT_SIZE_MD,
     FONT_SIZE_SM,
     FONT_SIZE_XS,
@@ -35,7 +36,7 @@ from config import (
 from i18n import t
 from models.entities import AppState
 from services.claude_service import ClaudeService, save_api_key, load_api_key
-from ui.helpers import SnackService, accent_btn, friendly_http_error
+from ui.helpers import DictationDraft, SnackService, accent_btn, friendly_http_error, markdown_text
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ class ChatView:
         # Speech-to-text
         self._stt_initialized: bool = False
         self._stt_listening: bool = False
+        self._dictation_draft: Optional[DictationDraft] = None
         self._mic_btn: Optional[ft.IconButton] = None
 
         if STT_AVAILABLE:
@@ -87,12 +89,13 @@ class ChatView:
     def _reset_conversation(self) -> None:
         """Reset conversation state for a fresh chat session."""
         self._messages.clear()
+        self._dictation_draft = None
 
     # ── Chat bubbles ───────────────────────────────────────────────────
 
     def _user_bubble(self, text: str) -> ft.Container:
         return ft.Container(
-            content=ft.Text(text, size=FONT_SIZE_MD, color=COLORS["white"], selectable=True),
+            content=ft.Text(text, size=FONT_SIZE_BASE, color=COLORS["on_accent"], selectable=True),
             bgcolor=COLORS["accent"],
             border_radius=BORDER_RADIUS_MD,
             padding=ft.Padding.symmetric(horizontal=12, vertical=8),
@@ -102,11 +105,7 @@ class ChatView:
 
     def _assistant_bubble(self, text: str) -> ft.Container:
         return ft.Container(
-            content=ft.Markdown(
-                text,
-                selectable=True,
-                extension_set=ft.MarkdownExtensionSet.GITHUB_FLAVORED,
-            ),
+            content=markdown_text(text, extension_set=ft.MarkdownExtensionSet.GITHUB_FLAVORED),
             bgcolor=COLORS["card"],
             border_radius=BORDER_RADIUS_MD,
             padding=ft.Padding.symmetric(horizontal=12, vertical=8),
@@ -129,12 +128,12 @@ class ChatView:
             margin=ft.Margin.only(right=60, bottom=4),
         )
 
-    def _tool_action_chip(self, action: str, detail: str) -> ft.Container:
+    def _tool_action_chip(self, action_key: str, detail: str) -> ft.Container:
         return ft.Container(
             content=ft.Row(
                 [
                     ft.Icon(ft.Icons.CHECK_CIRCLE, size=14, color=COLORS["green"]),
-                    ft.Text(f"{action}: {detail}", size=FONT_SIZE_XS, color=COLORS["green"]),
+                    ft.Text(f"{t(action_key)}: {detail}", size=FONT_SIZE_XS, color=COLORS["green"]),
                 ],
                 spacing=4,
             ),
@@ -154,9 +153,8 @@ class ChatView:
 
     def _on_stt_result(self, e: ft.ControlEvent) -> None:
         data = json.loads(e.data)
-        if self._input_field:
-            self._input_field.value = data.get("text", "")
-            self._input_field.update()
+        if self._dictation_draft:
+            self._dictation_draft.apply(data.get("text", ""))
         if data.get("final", False):
             self._set_mic_state(False)
 
@@ -171,11 +169,13 @@ class ChatView:
     def _on_stt_status(self, e: ft.ControlEvent) -> None:
         data = json.loads(e.data)
         status = data.get("status", "")
-        listening = status == "listening"
-        self._set_mic_state(listening)
+        if status in ("listening", "done"):
+            self._set_mic_state(status == "listening")
 
     def _set_mic_state(self, listening: bool) -> None:
         self._stt_listening = listening
+        if not listening:
+            self._dictation_draft = None
         if self._mic_btn:
             self._mic_btn.icon = ft.Icons.STOP_CIRCLE if listening else ft.Icons.MIC
             self._mic_btn.icon_color = COLORS["danger"] if listening else COLORS["accent"]
@@ -191,7 +191,9 @@ class ChatView:
                 await self._stt.stop()
                 return
 
-            # Immediate visual feedback before any await
+            if not self._input_field:
+                return
+            self._dictation_draft = DictationDraft(self._input_field)
             self._set_mic_state(True)
 
             if not self._stt_initialized:
@@ -210,6 +212,9 @@ class ChatView:
                     return
                 self._stt_initialized = True
 
+            if self._dictation_draft is None:
+                self._set_mic_state(False)
+                return
             logger.info("STT: starting listen")
             await self._stt.listen(partial_results=True, listen_mode="dictation", on_device=False)
         except SttError as exc:
@@ -232,6 +237,7 @@ class ChatView:
             return
 
         # Clear input and add user bubble
+        self._dictation_draft = None
         self._input_field.value = ""
         self._add_bubble(self._user_bubble(text))
 
@@ -248,7 +254,7 @@ class ChatView:
 
             # Show tool action chips
             for action in tool_actions:
-                self._add_bubble(self._tool_action_chip(action["action"], action["detail"]))
+                self._add_bubble(self._tool_action_chip(**action))
 
             # Show assistant response
             self._add_bubble(self._assistant_bubble(response_text))
@@ -316,13 +322,12 @@ class ChatView:
     def _build_setup_card(self) -> ft.Container:
         """Build the API key setup card."""
         self._api_key_field = ft.TextField(
-            label=t("claude_api_key"),
+            label=t("provider_api_key"),
             password=True,
             can_reveal_password=True,
             border_color=COLORS["border"],
             bgcolor=COLORS["input_bg"],
             border_radius=BORDER_RADIUS,
-            label_style=ft.TextStyle(size=FONT_SIZE_SM),
         )
 
         # Pre-fill existing key if changing
@@ -340,7 +345,7 @@ class ChatView:
                     ft.Row(
                         [
                             ft.Icon(ft.Icons.KEY, color=COLORS["accent"]),
-                            ft.Text(t("claude_api_key"), weight="bold", size=16),
+                            ft.Text(t("provider_api_key"), weight="bold", size=16),
                         ],
                         spacing=10,
                     ),
@@ -391,8 +396,10 @@ class ChatView:
         header = ft.Row(
             [
                 back_btn,
-                ft.Text(t("claude_chat"), size=24, weight="bold"),
-                ft.Container(expand=True),
+                ft.Column([
+                    ft.Text(t("relu_chat"), size=24, weight="bold"),
+                    ft.Text(t("relu_intro"), size=13, color=COLORS["done_text"]),
+                ], spacing=0, expand=True),
                 change_key_btn,
             ],
         )
@@ -421,13 +428,14 @@ class ChatView:
         )
 
         self._input_field = ft.TextField(
-            hint_text=t("ask_claude"),
+            hint_text=t("ask_relu"),
             border_color=COLORS["border"],
             bgcolor=COLORS["input_bg"],
             border_radius=BORDER_RADIUS,
             expand=True,
             on_submit=lambda e: self.page.run_task(self._on_send),
-            text_size=FONT_SIZE_MD,
+            text_size=FONT_SIZE_BASE,
+            hint_style=ft.TextStyle(size=FONT_SIZE_BASE),
             content_padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             multiline=True,
             min_lines=1,

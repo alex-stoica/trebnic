@@ -10,6 +10,9 @@ from config import (
     DIALOG_WIDTH_LG,
     DATE_PICKER_YEARS,
     BORDER_RADIUS,
+    FONT_SIZE_BASE,
+    FONT_SIZE_LG,
+    FONT_SIZE_XL,
     SPACING_XS,
     SPACING_SM,
     SPACING_MD,
@@ -29,15 +32,15 @@ from database import DatabaseError
 from models.entities import Task, AppState, TimeEntry
 from services.logic import TaskService
 from services.project_service import suggest_project
-from ui.components.project_controls import project_icon, project_label
 from services.time_entry_service import TimeEntryService
 from ui.formatters import TimeFormatter
-from ui.helpers import accent_btn, danger_btn, SnackService
+from ui.helpers import accent_btn, danger_btn, form_dropdown, picker_date, SnackService
 from ui.dialogs.base import open_dialog, create_option_item
 from ui.dialogs.dialog_state import RecurrenceState
 from ui.components.duration_knob import DurationKnob
+from ui.components.project_controls import project_icon, project_label
 from events import event_bus, AppEvent
-from i18n import t
+from i18n import format_date, t
 
 
 class DatePickerManager:
@@ -154,7 +157,7 @@ class RecurrenceDialogController:
 
         self.weekdays_section = ft.Column(
             [
-                ft.Text(t("on_these_days"), weight="bold", size=13),
+                ft.Text(t("on_these_days"), weight="bold", size=FONT_SIZE_LG),
                 ft.Row(self.weekday_cbs[:4], spacing=0),
                 ft.Row(self.weekday_cbs[4:], spacing=0),
             ],
@@ -162,17 +165,13 @@ class RecurrenceDialogController:
             spacing=SPACING_MD,
         )
 
-        self.freq_dd = ft.Dropdown(
+        self.freq_dd = form_dropdown(
             value=self.state.frequency.value,
             options=[
                 ft.dropdown.Option(RecurrenceFrequency.DAYS.value, t("freq_days")),
                 ft.dropdown.Option(RecurrenceFrequency.WEEKS.value, t("freq_weeks")),
                 ft.dropdown.Option(RecurrenceFrequency.MONTHS.value, t("freq_months")),
             ],
-            border_color=COLORS["border"],
-            bgcolor=COLORS["input_bg"],
-            border_radius=8,
-            width=120,
             on_select=self._on_freq_change,
         )
 
@@ -181,7 +180,7 @@ class RecurrenceDialogController:
             border_color=COLORS["border"],
             bgcolor=COLORS["input_bg"],
             border_radius=8,
-            width=50,
+            width=60,
             text_align=ft.TextAlign.CENTER,
             on_change=self._on_interval_change,
         )
@@ -189,12 +188,14 @@ class RecurrenceDialogController:
         self.enable_switch = ft.Switch(
             value=self.state.enabled,
             label=t("enable_recurrence"),
+            label_text_style=ft.TextStyle(size=FONT_SIZE_XL),
             on_change=self._on_enable_change,
         )
 
         default_end = self.state.end_date or (date.today() + timedelta(days=90))
         self.end_date_text = ft.Text(
-            default_end.strftime("%b %d, %Y"),
+            format_date(default_end, "%b %d, %Y"),
+            size=FONT_SIZE_LG,
             color=COLORS["accent"],
         )
 
@@ -227,6 +228,7 @@ class RecurrenceDialogController:
         self.from_completion_switch = ft.Switch(
             value=self.state.from_completion,
             label=t("recur_from_completion"),
+            label_text_style=ft.TextStyle(size=FONT_SIZE_LG),
             on_change=self._on_from_completion_change,
         )
 
@@ -286,9 +288,8 @@ class RecurrenceDialogController:
     def _on_end_date_change(self, e: ft.ControlEvent) -> None:
         """Handle end date picker change."""
         if e.control.value:
-            value = e.control.value
-            self.state.end_date = value.date() if hasattr(value, "date") else value
-            self.end_date_text.value = self.state.end_date.strftime("%b %d, %Y")
+            self.state.end_date = picker_date(e.control.value)
+            self.end_date_text.value = format_date(self.state.end_date, "%b %d, %Y")
             self.end_type_group.value = "on_date"
             self.state.end_type = "on_date"
             self.page.update()
@@ -312,10 +313,10 @@ class RecurrenceDialogController:
                 [
                     self.enable_switch,
                     ft.Divider(height=SPACING_2XL, color=COLORS["border"]),
-                    ft.Text(t("frequency_label"), weight="bold", size=13),
+                    ft.Text(t("frequency_label"), weight="bold", size=FONT_SIZE_LG),
+                    ft.Text(t("repeat_every"), size=FONT_SIZE_BASE),
                     ft.Row(
                         [
-                            ft.Text(t("repeat_every"), size=13),
                             self.interval_field,
                             self.freq_dd,
                         ],
@@ -324,7 +325,7 @@ class RecurrenceDialogController:
                     ft.Divider(height=SPACING_LG, color="transparent"),
                     self.weekdays_section,
                     ft.Divider(height=SPACING_2XL, color=COLORS["border"]),
-                    ft.Text(t("behavior"), weight="bold", size=13),
+                    ft.Text(t("behavior"), weight="bold", size=FONT_SIZE_LG),
                     self.from_completion_switch,
                     ft.Text(
                         t("from_completion_explanation"),
@@ -332,7 +333,7 @@ class RecurrenceDialogController:
                         color=COLORS["done_text"],
                     ),
                     ft.Divider(height=SPACING_2XL, color=COLORS["border"]),
-                    ft.Text(t("ends"), weight="bold", size=13),
+                    ft.Text(t("ends"), weight="bold", size=FONT_SIZE_LG),
                     self.end_type_group,
                 ],
                 spacing=SPACING_LG,
@@ -373,12 +374,12 @@ class TaskDialogs:
                 return t("due_date_cleared")
             return t("task_moved_to_draft")
         elif new_date <= today:
-            date_str = new_date.strftime('%b %d')
+            date_str = format_date(new_date, "%b %d")
             if current_nav == NavItem.TODAY:
                 return t("date_set_to").replace("{date}", date_str)
             return t("date_set_to_see_today").replace("{date}", date_str)
         else:
-            date_str = new_date.strftime('%b %d')
+            date_str = format_date(new_date, "%b %d")
             if current_nav == NavItem.TODAY and self.state.task_filter.value == "next":
                 return t("date_set_to").replace("{date}", date_str)
             return t("date_set_to_see_upcoming").replace("{date}", date_str)
@@ -485,7 +486,7 @@ class TaskDialogs:
 
         content = ft.Container(
             width=DIALOG_WIDTH_SM,
-            content=ft.Column(opts, tight=True, spacing=SPACING_SM, scroll=ft.ScrollMode.AUTO),
+            content=ft.Column(opts, tight=True, spacing=SPACING_SM),
         )
 
         _, close = open_dialog(
@@ -493,6 +494,7 @@ class TaskDialogs:
             t("assign_to_project"),
             content,
             lambda c: [ft.TextButton(t("cancel"), on_click=c)],
+            scrollable=True,
         )
 
     def _ensure_date_picker(self) -> ft.DatePicker:
@@ -552,8 +554,7 @@ class TaskDialogs:
 
         def handle_change(e: ft.ControlEvent) -> None:
             if e.control.value:
-                value = e.control.value
-                new_date = value.date() if hasattr(value, "date") else value
+                new_date = picker_date(e.control.value)
 
                 async def _handle() -> None:
                     await self.task_service.set_task_due_date(task, new_date)
@@ -679,49 +680,21 @@ class TaskDialogs:
         )
         remaining = max(0, task.estimated_seconds - task.spent_seconds)
 
-        def stat_card(
-            icon: str,
-            label: str,
-            value: str,
-            color: str,
-        ) -> ft.Container:
-            return ft.Container(
-                content=ft.Column(
-                    [
-                        ft.Row(
-                            [ft.Icon(icon, color=color), ft.Text(label, weight="bold")],
-                            spacing=SPACING_LG,
-                        ),
-                        ft.Text(value, size=24, weight="bold", color=color),
-                    ],
-                    spacing=SPACING_SM,
-                ),
-                bgcolor=COLORS["card"],
-                padding=PADDING_2XL,
-                border_radius=BORDER_RADIUS,
-            )
+        def metric(icon, label, seconds, color):
+            return ft.Column([
+                ft.Row([ft.Icon(icon, size=14, color=color),
+                        ft.Text(t(label), expand=True, size=12, weight="bold")],
+                       spacing=SPACING_XS),
+                ft.Text(TimeFormatter.seconds_to_display(seconds), size=12, color=COLORS["done_text"]),
+            ], spacing=SPACING_XS, expand=True, tight=True)
 
-        estimated_card = ft.Container(
-            content=ft.Column(
-                [
-                    ft.Row(
-                        [
-                            ft.Icon(ft.Icons.SCHEDULE, color=COLORS["blue"]),
-                            ft.Text(t("estimated"), weight="bold"),
-                        ],
-                        spacing=SPACING_LG,
-                    ),
-                    ft.Text(
-                        TimeFormatter.seconds_to_display(task.estimated_seconds),
-                        size=18,
-                        color=COLORS["done_text"],
-                    ),
-                ],
-                spacing=SPACING_SM,
-            ),
-            bgcolor=COLORS["card"],
-            padding=PADDING_2XL,
-            border_radius=BORDER_RADIUS,
+        time_summary = ft.Container(
+            content=ft.Row([
+                metric(ft.Icons.TIMER, "time_spent", task.spent_seconds, COLORS["accent"]),
+                metric(ft.Icons.HOURGLASS_EMPTY, "remaining", remaining, COLORS["orange"]),
+                metric(ft.Icons.SCHEDULE, "estimated", task.estimated_seconds, COLORS["blue"]),
+            ], spacing=SPACING_SM, vertical_alignment=ft.CrossAxisAlignment.START),
+            bgcolor=COLORS["card"], padding=PADDING_MD, border_radius=BORDER_RADIUS,
         )
 
         progress_card = ft.Container(
@@ -749,10 +722,10 @@ class TaskDialogs:
         project_row = ft.Container(
             content=ft.Row(
                 [
-                    ft.Icon(ft.Icons.FOLDER, size=16, color=COLORS["done_text"]),
+                    project_icon(project, 16) if project else ft.Icon(ft.Icons.FOLDER, size=16, color=COLORS["done_text"]),
                     ft.Text(
                         t("project_colon").replace(
-                            "{name}", project.name if project else t("unassigned")
+                            "{name}", project_label(project) if project else t("no_project")
                         ),
                         size=12,
                         color=COLORS["done_text"],
@@ -806,26 +779,24 @@ class TaskDialogs:
         # Completion-date editor — only meaningful for done tasks. Persistent (not
         # just the one-shot completion modal) so legacy/edited completions can be set.
         is_done = any(td.id == task.id for td in self.state.done_tasks)
+        dates = [ft.Row([
+            ft.Icon(ft.Icons.EVENT_NOTE, size=16, color=COLORS["done_text"]),
+            ft.Column([
+                ft.Text(t("creation_date"), weight="bold", size=13),
+                ft.Text(format_date(task.created_at, "%b %d, %Y %H:%M")
+                        if task.created_at else t("date_not_recorded"), size=12, color=COLORS["done_text"]),
+            ], spacing=SPACING_XS, expand=True),
+        ], spacing=SPACING_MD)]
+        if is_done:
+            dates.append(self._build_completion_row(task))
         column_items = [
-            stat_card(
-                ft.Icons.TIMER,
-                t("time_spent"),
-                TimeFormatter.seconds_to_display(task.spent_seconds),
-                COLORS["accent"],
-            ),
-            stat_card(
-                ft.Icons.HOURGLASS_EMPTY,
-                t("remaining"),
-                TimeFormatter.seconds_to_display(remaining),
-                COLORS["orange"],
-            ),
-            estimated_card,
+            time_summary,
             progress_card,
             entries_card,
             project_row,
+            ft.Container(content=ft.Column(dates, tight=True, spacing=SPACING_SM),
+                         bgcolor=COLORS["card"], padding=PADDING_MD, border_radius=BORDER_RADIUS),
         ]
-        if is_done:
-            column_items.append(self._build_completion_row(task))
 
         content = ft.Container(
             width=DIALOG_WIDTH_MD,
@@ -841,6 +812,8 @@ class TaskDialogs:
             t("stats_title").replace("{title}", task.title),
             content,
             lambda c: [ft.TextButton(t("close"), on_click=c)],
+            scrollable=True,
+            inset_padding=ft.Padding.symmetric(horizontal=16, vertical=20),
         )
 
     def confirm_delete(self, task: Task, on_confirm: Callable[[], None]) -> None:
@@ -885,7 +858,7 @@ class TaskDialogs:
             is_done = tk.id in done_ids
             row = ft.Row(
                 [
-                    ft.Text(project.icon if project else "📋", size=16),
+                    project_icon(project, 16) if project else ft.Text("📋", size=16),
                     ft.Text(
                         tk.title,
                         size=14,
@@ -936,11 +909,11 @@ class TaskDialogs:
             lambda c: [ft.TextButton(t("cancel"), on_click=c)],
         )
 
-    def _build_completion_row(self, task: Task) -> ft.Container:
+    def _build_completion_row(self, task: Task) -> ft.Row:
         """Editable completion-date row for a done task (date + time)."""
         def _label() -> str:
             if task.completed_at:
-                return task.completed_at.strftime("%b %d, %Y %H:%M")
+                return format_date(task.completed_at, "%b %d, %Y %H:%M")
             return t("no_completion_date")
 
         value_text = ft.Text(_label(), size=12, color=COLORS["accent"])
@@ -973,7 +946,7 @@ class TaskDialogs:
                     self.page.overlay.remove(date_picker)
                 if picked is None:
                     return
-                d = picked.date() if hasattr(picked, "date") else picked
+                d = picker_date(picked)
                 time_picker = ft.TimePicker(value=base.time())
 
                 def on_time(tev: ft.ControlEvent) -> None:
@@ -999,31 +972,13 @@ class TaskDialogs:
             date_picker.open = True
             self.page.update()
 
-        return ft.Container(
-            content=ft.Row(
-                [
-                    ft.Icon(ft.Icons.EVENT_AVAILABLE, size=16, color=COLORS["done_text"]),
-                    ft.Column(
-                        [
-                            ft.Text(t("completion_date"), weight="bold", size=13),
-                            value_text,
-                        ],
-                        spacing=SPACING_XS,
-                        expand=True,
-                    ),
-                    ft.IconButton(
-                        icon=ft.Icons.EDIT_CALENDAR,
-                        icon_color=COLORS["accent"],
-                        tooltip=t("set_completion_date"),
-                        on_click=edit,
-                    ),
-                ],
-                spacing=SPACING_MD,
-            ),
-            bgcolor=COLORS["card"],
-            padding=PADDING_XL,
-            border_radius=BORDER_RADIUS,
-        )
+        return ft.Row([
+            ft.Icon(ft.Icons.EVENT_AVAILABLE, size=16, color=COLORS["done_text"]),
+            ft.Column([ft.Text(t("completion_date"), weight="bold", size=13), value_text],
+                      spacing=SPACING_XS, expand=True),
+            ft.IconButton(icon=ft.Icons.EDIT_CALENDAR, icon_color=COLORS["accent"],
+                          tooltip=t("set_completion_date"), on_click=edit),
+        ], spacing=SPACING_MD)
 
     def delete_recurrence(
         self,
@@ -1106,7 +1061,7 @@ class TaskDialogs:
         def _handle(e: ft.ControlEvent) -> None:
             value = e.control.value
             if value is not None:
-                on_pick(value.date() if hasattr(value, "date") else value)
+                on_pick(picker_date(value))
             if picker in self.page.overlay:
                 self.page.overlay.remove(picker)
 

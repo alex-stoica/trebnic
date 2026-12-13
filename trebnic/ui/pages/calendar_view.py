@@ -1,22 +1,23 @@
 import logging
 
 import flet as ft
-from ui.components.project_controls import project_edge
 from datetime import date, timedelta
 from typing import Callable, List, Optional, Set, Tuple
 
 from config import (
-    COLORS, CALENDAR_HEADER_HEIGHT, DIALOG_WIDTH_XL,
+    COLORS, CALENDAR_HEADER_HEIGHT, DIALOG_WIDTH_XL, FONT_SIZE_MD,
     SPACING_XS, SPACING_SM, PADDING_SM, PADDING_LG,
 )
 from database import DatabaseError
-from i18n import t
+from events import AppEvent, event_bus
+from i18n import format_date, t
 
 logger = logging.getLogger(__name__)
 from models.entities import AppState, Task
 from services.daily_notes_service import DailyNoteService
-from ui.helpers import SnackService
+from ui.helpers import SnackService, markdown_text
 from ui.dialogs.base import open_dialog
+from ui.components.project_controls import project_edge
 
 
 class CalendarView:
@@ -27,7 +28,7 @@ class CalendarView:
         daily_notes_service: DailyNoteService,
         snack: SnackService,
         on_update: Optional[Callable[[], None]] = None,
-        on_open_notes: Optional[Callable] = None,
+        on_open_notes: Optional[Callable[[date], None]] = None,
     ) -> None:
         self.page = page
         self.state = state
@@ -50,12 +51,8 @@ class CalendarView:
         return start, end
 
     def _open_daily_note(self, note_date: date) -> None:
-        """Open a read-only dialog for a daily note. For today, offer 'Edit in notes' button."""
-        md = ft.Markdown(
-            value=f"*{t('no_note_yet')}*",
-            selectable=True,
-            extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-        )
+        """Preview a daily note and open its editor."""
+        md = markdown_text(f"*{t('no_note_yet')}*")
 
         content = ft.Container(
             width=DIALOG_WIDTH_XL,
@@ -67,17 +64,16 @@ class CalendarView:
             ),
         )
 
-        is_today = note_date == date.today()
-        date_str = note_date.strftime("%b %d, %Y")
+        date_str = format_date(note_date, "%b %d, %Y")
 
         def go_to_notes(e: ft.ControlEvent) -> None:
             close(e)
             if self._on_open_notes:
-                self._on_open_notes()
+                self._on_open_notes(note_date)
 
         def make_actions(close_fn: Callable) -> list:
             actions = [ft.TextButton(t("close"), on_click=close_fn)]
-            if is_today and self._on_open_notes:
+            if self._on_open_notes and (note_date == date.today() or note_date in self._note_dates):
                 actions.append(ft.TextButton(t("edit_in_notes"), icon=ft.Icons.EDIT, on_click=go_to_notes))
             return actions
 
@@ -107,32 +103,32 @@ class CalendarView:
                 if (task.completed_at.date() if task.completed_at else task.due_date) == d]
         return pending, done
 
-    def _create_chip(self, task: Task, is_done: bool = False, is_mobile: bool = False) -> ft.Container:
+    def _create_chip(self, task: Task, is_done: bool = False) -> ft.Container:
         project = self.state.get_project_by_id(task.project_id)
         color = project.color if project else COLORS["unassigned"]
-        chip_text_size = 12 if is_mobile else 9
 
         if is_done:
             return ft.Container(
                 content=ft.Text(
-                    task.title,
-                    size=chip_text_size,
+                    f"{t('score_failed')} · {task.title}" if task.is_failed else task.title,
+                    size=FONT_SIZE_MD,
                     max_lines=3,
                     overflow=ft.TextOverflow.ELLIPSIS,
                     style=ft.TextStyle(decoration=ft.TextDecoration.LINE_THROUGH),
-                    color=COLORS["done_text"],
+                    color=COLORS["danger"] if task.is_failed else COLORS["done_text"],
                 ),
                 bgcolor=COLORS["done_bg"],
                 border=project_edge(color) if project else None,
                 padding=ft.Padding.symmetric(horizontal=4, vertical=2),
                 border_radius=4,
                 margin=ft.Margin.only(bottom=2),
+                on_click=lambda e: event_bus.emit(AppEvent.TASK_DETAILS_REQUESTED, task),
             )
 
         return ft.Container(
             content=ft.Text(
                 task.title,
-                size=chip_text_size,
+                size=FONT_SIZE_MD,
                 max_lines=3,
                 overflow=ft.TextOverflow.ELLIPSIS,
             ),
@@ -141,15 +137,12 @@ class CalendarView:
             padding=ft.Padding.symmetric(horizontal=4, vertical=2),
             border_radius=4,
             margin=ft.Margin.only(bottom=2),
+            on_click=lambda e: event_bus.emit(AppEvent.TASK_DETAILS_REQUESTED, task),
         )
 
     def _create_day_column(
         self, d: date, today: date, is_mobile: bool = False,
     ) -> ft.Container:
-        day_names = [
-            t("day_mon"), t("day_tue"), t("day_wed"), t("day_thu"),
-            t("day_fri"), t("day_sat"), t("day_sun"),
-        ]
         pending, done = self._get_tasks_for_date(d)
         has_note = d in self._note_dates
 
@@ -157,8 +150,8 @@ class CalendarView:
         is_past = d < today
         is_weekend = d.weekday() >= 5
 
-        items = [self._create_chip(t, is_mobile=is_mobile) for t in pending]
-        items.extend([self._create_chip(t, True, is_mobile=is_mobile) for t in done])
+        items = [self._create_chip(t) for t in pending]
+        items.extend(self._create_chip(t, is_done=True) for t in done)
 
         # Weekend headers get a faint warm tint when not today/past
         if is_today:
@@ -169,33 +162,31 @@ class CalendarView:
             header_bg = COLORS["calendar_header"]
         else:
             header_bg = COLORS["card"]
-        header_color = COLORS["white"] if is_today else COLORS["done_text"]
+        header_color = COLORS["on_accent"] if is_today else COLORS["done_text"]
 
-        day_name_size = 11 if is_mobile else 9
         day_num_size = 16 if is_mobile else 14
         note_icon_size = 12 if is_mobile else 10
 
-        weekday_idx = d.weekday()
-        header_controls = [
-            ft.Text(day_names[weekday_idx], size=day_name_size, color=header_color),
-            ft.Text(str(d.day), size=day_num_size, weight="bold", color=header_color),
-        ]
-
+        date_line = [ft.Text(str(d.day), size=day_num_size, weight="bold", color=header_color)]
         if has_note:
-            header_controls.append(
+            date_line.append(
                 ft.Icon(ft.Icons.STICKY_NOTE_2_OUTLINED, size=note_icon_size, color=header_color),
             )
 
         header = ft.Container(
             content=ft.Column(
-                header_controls,
+                [
+                    ft.Text(format_date(d, "%a"), size=FONT_SIZE_MD, color=header_color),
+                    ft.Row(date_line, alignment=ft.MainAxisAlignment.CENTER, spacing=2),
+                ],
+                tight=True,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                 spacing=0,
             ),
             bgcolor=header_bg,
-            padding=ft.Padding.symmetric(horizontal=4, vertical=6),
+            padding=ft.Padding.symmetric(horizontal=4, vertical=3),
             border_radius=6,
-            height=CALENDAR_HEADER_HEIGHT,
+            min_height=CALENDAR_HEADER_HEIGHT,
             alignment=ft.Alignment(0, 0),
             on_click=lambda e, day=d: self._open_daily_note(day),
             ink=True,
@@ -260,20 +251,20 @@ class CalendarView:
         num_days = 4 if is_mobile else 7
         days = [start + timedelta(days=i) for i in range(num_days)]
 
-        date_range = f"{days[0].strftime('%b %d')} - {days[-1].strftime('%b %d, %Y')}"
+        date_range = f"{format_date(days[0], '%b %d')} – {format_date(days[-1], '%b %d, %Y')}"
 
         nav_controls = ft.Row(
             [
                 ft.IconButton(
                     icon=ft.Icons.CHEVRON_LEFT,
                     icon_color=COLORS["accent"],
-                    tooltip=t("previous_week"),
+                    tooltip=t("previous_four_days" if is_mobile else "previous_week"),
                     on_click=lambda e: self._navigate(-1),
                 ),
                 ft.IconButton(
                     icon=ft.Icons.CHEVRON_RIGHT,
                     icon_color=COLORS["accent"],
-                    tooltip=t("next_week"),
+                    tooltip=t("next_four_days" if is_mobile else "next_week"),
                     on_click=lambda e: self._navigate(1),
                 ),
             ],
@@ -284,9 +275,10 @@ class CalendarView:
         header_row = ft.Row(
             [
                 ft.Icon(ft.Icons.CALENDAR_VIEW_WEEK, color=COLORS["accent"], size=20),
-                ft.Text(t("calendar"), size=16, weight="bold"),
-                ft.Container(expand=True),
-                ft.Text(date_range, color=COLORS["done_text"], size=11),
+                ft.Row([
+                    ft.Text(t("calendar"), size=18, weight="bold"),
+                    ft.Text(date_range, color=COLORS["done_text"], size=FONT_SIZE_MD),
+                ], expand=True, wrap=True, spacing=SPACING_SM, run_spacing=0),
                 nav_controls,
             ],
             spacing=SPACING_SM,

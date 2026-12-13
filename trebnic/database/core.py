@@ -1,17 +1,18 @@
 import aiosqlite
-from project_colors import reconcile_colors
 import asyncio
 import json
 import sqlite3
 import logging
 import threading
+from calendar import monthrange
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional, Any, AsyncIterator
 
 import database as _pkg
+from project_colors import reconcile_colors
 from config import DEFAULT_ESTIMATED_SECONDS, RecurrenceFrequency
-from database.helpers import DATA_GENERATION_SETTING, DatabaseError
+from database.helpers import CHAT_API_KEY_SETTING, DATA_GENERATION_SETTING, DatabaseError, _encrypt_field, require_write_key
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +32,9 @@ class DatabaseCore:
             with cls._instance_lock:
                 if cls._instance is None:
                     cls._instance = super().__new__(cls)
+                    cls._instance._initialized = False
                     cls._instance.data_generation = 0
                     cls._instance.generation_lock = asyncio.Lock()
-                    cls._instance._initialized = False
                     cls._instance._init_lock: Optional[asyncio.Lock] = None
                     cls._instance._conn: Optional[aiosqlite.Connection] = None
                     cls._instance._conn_lock: Optional[asyncio.Lock] = None
@@ -46,6 +47,7 @@ class DatabaseCore:
                 self._conn = await aiosqlite.connect(_pkg.DB_PATH)
                 self._conn.row_factory = aiosqlite.Row
                 await self._conn.execute("PRAGMA journal_mode=WAL")
+                await self._conn.execute("PRAGMA secure_delete=ON")
                 await self._conn.execute("PRAGMA busy_timeout=5000")
                 await self._conn.execute("PRAGMA foreign_keys=ON")
             except (sqlite3.Error, OSError) as e:
@@ -150,7 +152,8 @@ class DatabaseCore:
                     recurrence_end_type TEXT DEFAULT 'never',
                     recurrence_end_date TEXT,
                     is_draft INTEGER DEFAULT 0,
-                    completed_at TEXT
+                    completed_at TEXT,
+                    created_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS time_entries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -192,16 +195,20 @@ class DatabaseCore:
             async with conn.execute("PRAGMA table_info(tasks)") as cursor:
                 cols = [r[1] async for r in cursor]
 
-            if "postponements" not in cols:
-                await conn.execute("ALTER TABLE tasks ADD COLUMN initial_estimated_seconds INTEGER")
-                await conn.execute("ALTER TABLE tasks ADD COLUMN postponements INTEGER NOT NULL DEFAULT 0")
-                await conn.execute("ALTER TABLE tasks ADD COLUMN is_failed INTEGER NOT NULL DEFAULT 0")
+            if "reading_since" not in cols:
+                await conn.execute("ALTER TABLE tasks ADD COLUMN reading_since TEXT")
+            if "created_at" not in cols:
+                await conn.execute("ALTER TABLE tasks ADD COLUMN created_at TEXT")
             if "series_id" not in cols:
                 await conn.execute("ALTER TABLE tasks ADD COLUMN series_id TEXT")
             await conn.execute("UPDATE tasks SET series_id=lower(hex(randomblob(16))) "
                                "WHERE recurrent=1 AND series_id IS NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_series_due "
                                "ON tasks(series_id, due_date) WHERE series_id IS NOT NULL")
+            if "postponements" not in cols:
+                await conn.execute("ALTER TABLE tasks ADD COLUMN initial_estimated_seconds INTEGER")
+                await conn.execute("ALTER TABLE tasks ADD COLUMN postponements INTEGER NOT NULL DEFAULT 0")
+                await conn.execute("ALTER TABLE tasks ADD COLUMN is_failed INTEGER NOT NULL DEFAULT 0")
             if "reminder_time" not in cols:
                 await conn.execute("ALTER TABLE tasks ADD COLUMN reminder_time TEXT")
             if "reminder_weekdays" not in cols:
@@ -222,6 +229,9 @@ class DatabaseCore:
                 await conn.execute(
                     "ALTER TABLE tasks ADD COLUMN recurrence_from_completion INTEGER DEFAULT 0"
                 )
+            if "recurrence_month_day" not in cols:
+                await conn.execute("ALTER TABLE tasks ADD COLUMN recurrence_month_day INTEGER")
+                await self._backfill_month_days(conn)
             if "is_draft" not in cols:
                 await conn.execute(
                     "ALTER TABLE tasks ADD COLUMN is_draft INTEGER DEFAULT 0"
@@ -311,6 +321,33 @@ class DatabaseCore:
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error during schema migration: {e}")
             raise DatabaseError(f"Failed to migrate schema: {e}") from e
+
+    @staticmethod
+    async def _backfill_month_days(conn: aiosqlite.Connection) -> None:
+        rows = await conn.execute_fetchall(
+            "SELECT id, series_id, due_date, recurrence_interval, recurrence_month_day FROM tasks "
+            "WHERE recurrent=1 AND recurrence_frequency='months' AND recurrence_from_completion=0 "
+            "AND due_date IS NOT NULL ORDER BY series_id, id"
+        )
+        previous_series = previous_due = previous_interval = previous_day = None
+        updates = []
+        for row in rows:
+            try:
+                due = date.fromisoformat(row["due_date"])
+            except (TypeError, ValueError):
+                previous_due = None
+                continue
+            month_day = row["recurrence_month_day"]
+            if month_day is None:
+                month_day = due.day
+                if previous_due and row["series_id"] == previous_series:
+                    months = (due.year - previous_due.year) * 12 + due.month - previous_due.month
+                    if months == previous_interval and due.day == min(previous_due.day, monthrange(due.year, due.month)[1]):
+                        month_day = previous_day
+                updates.append((month_day, row["id"]))
+            previous_series, previous_due = row["series_id"], due
+            previous_interval, previous_day = row["recurrence_interval"], month_day
+        await conn.executemany("UPDATE tasks SET recurrence_month_day=? WHERE id=?", updates)
 
     async def _reconcile_spent_seconds(self, conn: aiosqlite.Connection) -> None:
         """Make task.spent_seconds the canonical sum of completed time entries.
@@ -409,14 +446,29 @@ class DatabaseCore:
             logger.warning(f"Error getting setting {key}: {e}")
             return default
 
-    async def set_setting(self, key: str, value: Any) -> None:
+    async def reserve_remote_command(self, key: str, pending: str) -> str | None:
+        async with self._transaction() as conn:
+            await require_write_key(conn)
+            rows = await conn.execute_fetchall("SELECT value FROM settings WHERE key=?", (key,))
+            if rows:
+                receipt = json.loads(rows[0][0])
+                if not isinstance(receipt, str) or not receipt:
+                    raise DatabaseError("Invalid command receipt")
+                return receipt
+            value = _encrypt_field(pending, f"settings.value:{key}")
+            await conn.execute("INSERT INTO settings (key,value) VALUES (?,?)", (key, json.dumps(value)))
+            return None
+
+    async def set_setting(self, key: str, value: Any, *, encrypt: bool = False) -> None:
         try:
-            async with self._get_connection() as conn:
+            async with self._transaction() as conn:
+                if encrypt or key == CHAT_API_KEY_SETTING or key.startswith("remote_command:"):
+                    await require_write_key(conn)
+                    value = _encrypt_field(value, f"settings.value:{key}")
                 await conn.execute(
                     "INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)",
                     (key, json.dumps(value))
                 )
-                await conn.commit()
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error setting {key}: {e}")
             raise DatabaseError(f"Failed to save setting: {e}") from e

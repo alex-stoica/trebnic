@@ -5,6 +5,9 @@ Use TimeFormatter.seconds_to_display() for stats, seconds_to_hms() for timers.
 """
 
 
+from i18n import t
+
+
 class TimeFormatter:
     """Unified time formatting utilities for the application."""
 
@@ -33,13 +36,12 @@ class TimeFormatter:
 
     @staticmethod
     def minutes_to_display(minutes: int) -> str:
-        """Convert minutes to verbose format like '5 min' or '1 hr 30 min'."""
+        """Format minutes in the current language."""
         if minutes < 60:
             return f"{minutes} min"
         h, m = divmod(minutes, 60)
-        if m == 0:
-            return f"{h} hr" if h == 1 else f"{h} hrs"
-        return f"{h} hr {m} min" if h == 1 else f"{h} hrs {m} min"
+        hours = t("duration_hour" if h == 1 else "duration_hours").format(count=h)
+        return f"{hours} {m} min" if m else hours
 
     @staticmethod
     def seconds_to_timer(seconds: int) -> str:

@@ -24,23 +24,21 @@ class StateManager:
         self._state.done_tasks.append(task)
 
     def remove_task(self, task: Task) -> None:
-        try:
-            self._state.tasks.remove(task)
-        except ValueError:
-            pass
+        self._remove_task(self._state.tasks, task)
 
     def remove_done_task(self, task: Task) -> None:
-        try:
-            self._state.done_tasks.remove(task)
-        except ValueError:
-            pass
+        self._remove_task(self._state.done_tasks, task)
+
+    @staticmethod
+    def _remove_task(tasks, task):
+        tasks[:] = [item for item in tasks if item is not task and (task.id is None or item.id != task.id)]
 
     def remove_task_from_any(self, task: Task) -> None:
         self.remove_task(task)
         self.remove_done_task(task)
 
     def move_to_done(self, task: Task) -> None:
-        self.remove_task(task)
+        self.remove_task_from_any(task)
         self.add_done_task(task)
 
     # -- single-item project mutations --

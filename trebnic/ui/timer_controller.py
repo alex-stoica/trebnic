@@ -56,11 +56,19 @@ class TimerController:
         )
 
     def start_timer(self, task: Task) -> None:
-        """Start the timer for a task."""
+        """Start this task's timer."""
         if self.timer_svc.running:
             self.snack.show(t("stop_current_timer_first"), COLORS["danger"])
             return
         if self.timer_svc.start(task):
+            self.snack.show(t("timer_started_for").replace("{title}", task.title))
+
+    async def start_from_notification(self, task: Task, token: str) -> None:
+        if self.timer_svc.running:
+            if self.timer_svc.active_task.id != task.id:
+                self.snack.show(t("stop_current_timer_first"), COLORS["danger"])
+            return
+        if await self.timer_svc.start_from_notification(task, token):
             self.snack.show(t("timer_started_for").replace("{title}", task.title))
 
     def on_timer_stop(self, e: ft.ControlEvent) -> None:
@@ -74,7 +82,7 @@ class TimerController:
     def recover_timer(self, state: AppState) -> None:
         """Recover observed time, then resume."""
         entry = state.recovered_timer_entry
-        task = state.get_task_by_id(entry.task_id) if entry else None
+        task = state.get_task_by_id(entry.task_id, pending_only=True) if entry else None
         if task is not None:
             elapsed_str = format_timer_display(self.timer_svc.banked_recovery_seconds(entry))
             if self.timer_svc.recover(entry, task):

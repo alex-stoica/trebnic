@@ -1,3 +1,4 @@
+import asyncio
 import flet as ft
 from datetime import date
 from typing import Callable, List, Optional
@@ -7,11 +8,12 @@ from config import (
     PADDING_LG, PADDING_XL, PADDING_3XL,
 )
 from database import DatabaseError
-from i18n import t
+from i18n import format_date, t
 from models.entities import AppState, DailyNote
 from services.daily_notes_service import DailyNoteService
-from ui.helpers import SnackService
+from ui.helpers import SnackService, markdown_text
 
+HISTORY_PAGE_SIZE = 50
 
 class NotesView:
     """Notes list page — read-only view of today's note and recent notes.
@@ -33,6 +35,7 @@ class NotesView:
         self.snack = snack
         self.navigate = navigate
         self._recent_notes: List[DailyNote] = []
+        self._history_lock = asyncio.Lock()
         self._expanded_date: Optional[date] = None
         self._build_controls()
 
@@ -49,16 +52,12 @@ class NotesView:
             padding=ft.Padding.symmetric(horizontal=16, vertical=14),
             border_radius=8,
             bgcolor=COLORS["card"],
-            on_click=lambda e: self._open_editor(date.today()),
+            on_click=lambda e: self.open_editor(date.today()),
             ink=True,
             visible=True,
         )
 
-        self._note_markdown = ft.Markdown(
-            value="",
-            selectable=True,
-            extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-        )
+        self._note_markdown = markdown_text("")
 
         self._note_display = ft.Container(
             content=ft.Column(
@@ -70,17 +69,18 @@ class NotesView:
             border_radius=8,
             padding=PADDING_LG,
             visible=False,
-            on_click=lambda e: self._open_editor(date.today()),
+            on_click=lambda e: self.open_editor(date.today()),
             ink=True,
         )
 
         self._recent_list = ft.Column(controls=[], spacing=SPACING_MD)
+        self._older_button = ft.TextButton(on_click=self._load_older, visible=False)
 
         self._empty_recent = ft.Container(
             content=ft.Column(
                 [
-                    ft.Icon(ft.Icons.NOTES, size=48, color=COLORS["done_text"]),
-                    ft.Text(t("no_notes_yet"), size=16, color=COLORS["done_text"], weight="bold"),
+                    ft.Icon(ft.Icons.NOTES, size=24, color=COLORS["done_text"]),
+                    ft.Text(t("no_notes_yet"), size=14, color=COLORS["done_text"], weight="bold"),
                     ft.Text(t("no_notes_yet_desc"), size=13, color=COLORS["done_text"]),
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
@@ -91,7 +91,7 @@ class NotesView:
             visible=True,
         )
 
-    def _open_editor(self, note_date: date) -> None:
+    def open_editor(self, note_date: date) -> None:
         self.state.editing_note_date = note_date
         self.navigate(PageType.NOTE_EDITOR)
 
@@ -112,24 +112,44 @@ class NotesView:
             self._note_display.visible = False
             self._placeholder.visible = True
 
-    async def _load_recent_notes(self) -> None:
+    async def _load_recent_notes(self, *, older: bool = False) -> None:
         if self._svc is None:
             return
-        try:
-            self._recent_notes = await self._svc.get_recent_notes(limit=50)
-        except DatabaseError:
-            self.snack.show(t("notes_load_failed"), COLORS["danger"])
-            self._recent_notes = []
+        async with self._history_lock:
+            if older and not self._older_button.visible:
+                return
+            before = self._recent_notes[-1].date if older else None
+            limit = HISTORY_PAGE_SIZE if older else max(HISTORY_PAGE_SIZE, len(self._recent_notes))
+            today = date.today()
+            try:
+                notes = await self._svc.get_recent_notes(limit + 2, before=before)
+            except DatabaseError:
+                self.snack.show(t("notes_load_failed"), COLORS["danger"])
+                if not older:
+                    self._recent_notes.clear()
+                    self._older_button.visible = False
+                    self._render_recent()
+                return
+            history = [note for note in notes if note.date != today]
+            self._older_button.visible = len(history) > limit
+            if not older:
+                self._recent_notes.clear()
+            self._recent_notes.extend(history[:limit])
+            self._render_recent()
 
-        today = date.today()
-        self._recent_list.controls.clear()
-        for note in self._recent_notes:
-            if note.date == today:
-                continue
-            if not note.content.strip():
-                continue
-            self._recent_list.controls.append(self._build_note_card(note))
-        self._empty_recent.visible = len(self._recent_list.controls) == 0
+    async def _load_older(self, e: ft.ControlEvent) -> None:
+        if self._older_button.disabled:
+            return
+        self._older_button.disabled = True
+        try:
+            await self._load_recent_notes(older=True)
+        finally:
+            self._older_button.disabled = False
+            self.page.update()
+
+    def _render_recent(self) -> None:
+        self._recent_list.controls = [self._build_note_card(note) for note in self._recent_notes]
+        self._empty_recent.visible = not self._recent_notes
 
     def _build_note_card(self, note: DailyNote) -> ft.Container:
         is_expanded = self._expanded_date == note.date
@@ -137,13 +157,13 @@ class NotesView:
         if len(note.content) > 120:
             preview_text += "..."
 
-        date_label = note.date.strftime("%A, %b %d, %Y")
+        date_label = format_date(note.date, "%A, %b %d, %Y")
 
         children: List[ft.Control] = [
             ft.Row(
                 [
                     ft.Icon(ft.Icons.CALENDAR_TODAY, size=14, color=COLORS["accent"]),
-                    ft.Text(date_label, size=13, weight="bold"),
+                    ft.Text(date_label, size=14, weight="bold"),
                     ft.Container(expand=True),
                     ft.Icon(
                         ft.Icons.EXPAND_LESS if is_expanded else ft.Icons.EXPAND_MORE,
@@ -155,11 +175,7 @@ class NotesView:
         ]
 
         if is_expanded:
-            children.append(ft.Markdown(
-                value=note.content,
-                selectable=True,
-                extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-            ))
+            children.append(markdown_text(note.content, heading_size=14))
             children.append(ft.Row(
                 [
                     ft.Container(expand=True),
@@ -168,7 +184,7 @@ class NotesView:
                         icon_color=COLORS["accent"],
                         tooltip=t("edit"),
                         icon_size=18,
-                        on_click=lambda e, n=note: self._open_editor(n.date),
+                        on_click=lambda e, n=note: self.open_editor(n.date),
                     ),
                 ],
                 spacing=0,
@@ -196,18 +212,7 @@ class NotesView:
             self._expanded_date = None
         else:
             self._expanded_date = note_date
-        self.page.run_task(self._rebuild_recent)
-
-    async def _rebuild_recent(self) -> None:
-        today = date.today()
-        self._recent_list.controls.clear()
-        for note in self._recent_notes:
-            if note.date == today:
-                continue
-            if not note.content.strip():
-                continue
-            self._recent_list.controls.append(self._build_note_card(note))
-        self._empty_recent.visible = len(self._recent_list.controls) == 0
+        self._render_recent()
         self.page.update()
 
     def refresh(self) -> None:
@@ -219,6 +224,7 @@ class NotesView:
         self.page.update()
 
     def build(self) -> ft.Column:
+        self._older_button.content = t("older_notes")
         today_section = ft.Container(
             content=ft.Column(
                 [
@@ -234,10 +240,11 @@ class NotesView:
 
         recent_section = ft.Column(
             [
-                ft.Text(t("recent_notes"), size=14, weight="bold", color=COLORS["done_text"]),
+                ft.Text(t("recent_notes"), size=16, weight="bold", color=COLORS["done_text"]),
                 ft.Divider(height=SPACING_MD, color="transparent"),
                 self._empty_recent,
                 self._recent_list,
+                self._older_button,
             ],
         )
 

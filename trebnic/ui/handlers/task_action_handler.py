@@ -11,14 +11,14 @@ from typing import List, Callable, Optional
 from datetime import date as date_type, datetime, timedelta
 from ui.dialogs.base import open_dialog
 
-from config import COLORS, ANIMATION_DELAY, NavItem
+from config import COLORS, ANIMATION_DELAY, FONT_SIZE_XL, FONT_SIZE_LG, FONT_SIZE_BASE, NavItem
 from database import DatabaseError
 from events import event_bus, AppEvent, Subscription
-from i18n import t
+from i18n import format_date, format_points, t
 from models.entities import Task, AppState
 from services.logic import TaskService
 from services.time_entry_service import TimeEntryService
-from ui.helpers import SnackService
+from ui.helpers import SnackService, guard_task_action
 from ui.dialogs import TaskDialogs
 from ui.timer_controller import TimerController
 
@@ -114,22 +114,12 @@ class TaskActionHandler:
         Ask for actual duration when nothing was tracked; otherwise complete directly.
         """
         async def _complete() -> None:
-            # If a timer is running on THIS task, stop it first — don't leave it
-            # ticking on a completed task. stop() banks or discards per policy.
-            ts = self._timer_ctrl.timer_svc
-            timer_was_running = (
-                ts.running and ts.active_task is not None and ts.active_task.id == task.id
-            )
-            if timer_was_running:
-                self._timer_ctrl.stop_timer()
-
-            # "Had time" counts only COMPLETED entries; a running entry doesn't.
             had_time = task.spent_seconds > 0
             if not had_time and task.id:
                 entries = await self._time_entry_svc.load_time_entries_for_task(task.id)
                 had_time = any(not e.is_running for e in entries)
 
-            if not had_time and not timer_was_running:
+            if not had_time:
                 self._show_completion_time(task)
             else:
                 await self._do_complete_async(task)
@@ -138,9 +128,13 @@ class TaskActionHandler:
 
     def _show_completion_time(self, task: Task) -> None:
         """Ask for actual work in quarter hours, without assuming the estimate."""
+        timer = self._timer_ctrl.timer_svc
+        if timer.running and timer.active_task.id == task.id:
+            self._page.run_task(guard_task_action(self._do_complete_async), task)
+            return
         self._refresh_ui()
-        duration = ft.Text("15 min", size=28)
-        error = ft.Text(color=COLORS["danger"])
+        duration = ft.Text("15 min", size=FONT_SIZE_LG)
+        error = ft.Text(size=FONT_SIZE_BASE, color=COLORS["danger"])
         busy = False
         recorded = False
 
@@ -178,16 +172,17 @@ class TaskActionHandler:
                 return
             close()
 
+        finish = guard_task_action(finish, on_stale=lambda: close())
         dialog, close = open_dialog(
             self._page, t("completion_duration"),
             ft.Container(width=360, content=ft.Column([
-                ft.Text(task.title), duration, slider, error,
+                ft.Text(task.title, size=FONT_SIZE_XL, weight="bold"), duration, slider, error,
             ], tight=True)),
             lambda c: [
                 ft.TextButton(t("cancel"), on_click=c),
                 ft.TextButton(t("completion_without_time"),
                               on_click=lambda e: self._page.run_task(finish, 0)),
-                ft.FilledButton(t("complete"), on_click=lambda e: self._page.run_task(
+                ft.FilledButton(t("complete_action"), on_click=lambda e: self._page.run_task(
                     finish, int(round(slider.value / 15)) * 15)),
             ],
         )
@@ -201,7 +196,7 @@ class TaskActionHandler:
         new_task = await self._service.complete_task(task, completed_at=completed_at)
         event_bus.emit(AppEvent.TASK_COMPLETED, task)
         if new_task:
-            self._snack.show(t("next_occurrence_scheduled").format(date=new_task.due_date.strftime("%b %d")))
+            self._snack.show(t("next_occurrence_scheduled").format(date=format_date(new_task.due_date, "%b %d")))
             event_bus.emit(AppEvent.TASK_CREATED, new_task)
         elif offer_add_time:
             self._snack.show(
@@ -233,7 +228,6 @@ class TaskActionHandler:
                 return
             busy = True
             try:
-                await self._timer_ctrl.timer_svc.finish_matching(lambda active: active.id == task.id)
                 next_task = await self._service.complete_task(task, failed=True)
                 event_bus.emit(AppEvent.TASK_COMPLETED, task)
                 if next_task:
@@ -248,8 +242,9 @@ class TaskActionHandler:
                 busy = False
                 self._snack.show(str(ex), COLORS["danger"])
 
+        fail = guard_task_action(fail, on_stale=lambda: close())
         _, close = open_dialog(self._page, t("score_mark_failed"),
-            ft.Text(t("score_fail_confirm").format(points=f"{.9 * base_points(task):g}")),
+            ft.Text(t("score_fail_confirm").format(points=format_points(.9 * base_points(task)))),
             lambda c: [ft.TextButton(t("cancel"), on_click=c),
                        ft.FilledButton(t("score_mark_failed"), on_click=fail)])
 
@@ -357,15 +352,19 @@ class TaskActionHandler:
                 self._snack.show(t("failed_to_postpone_task").format(error=e), COLORS["danger"])
                 return
 
+            if new_date is None:
+                self._refresh_ui()
+                self._snack.show(t("reading_without_deadline"))
+                return
             await asyncio.sleep(ANIMATION_DELAY)
             # Add context about where to find the task when postponing from Today/Inbox
             current_nav = self._state.selected_nav
             if new_date > today and current_nav in (NavItem.TODAY, NavItem.INBOX):
                 msg = t("task_postponed_to_upcoming").format(
-                    title=task.title, date=new_date.strftime("%b %d"),
+                    title=task.title, date=format_date(new_date, "%b %d"),
                 )
             else:
-                msg = t("task_postponed_to").format(title=task.title, date=new_date.strftime("%b %d"))
+                msg = t("task_postponed_to").format(title=task.title, date=format_date(new_date, "%b %d"))
             self._snack.show(msg, update=False)
             self._refresh_ui()
             event_bus.emit(AppEvent.TASK_UPDATED, task)

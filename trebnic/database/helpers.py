@@ -8,11 +8,22 @@ from registry import registry, Services
 logger = logging.getLogger(__name__)
 
 LOCKED_PLACEHOLDER = "[Locked]"
+CHAT_API_KEY_SETTING = "claude_api_key"
 DATA_GENERATION_SETTING = "local_data_generation"
+ALARM_ID_SETTINGS = ("custom_reminder_alarm_ids", "inactivity_alarm_ids")
+ALARM_GENERATION_SETTING = "local_alarm_generation"
 
 
 class DatabaseError(Exception):
     """Custom exception for database operations."""
+    pass
+
+
+class TaskEditConflict(DatabaseError):
+    pass
+
+
+class BackupPasswordRequired(DatabaseError):
     pass
 
 
@@ -25,45 +36,46 @@ class LockedDataWriteError(DatabaseError):
     pass
 
 
-def _encrypt_field(value: Optional[str]) -> Optional[str]:
-    """Encrypt a field value if encryption is enabled and unlocked.
+async def claim_notification(conn, token: str) -> bool:
+    cursor = await conn.execute("INSERT OR IGNORE INTO notification_actions(token) VALUES (?)", (token,))
+    return cursor.rowcount == 1
 
-    Returns the original value if:
-    - Value is None or empty
-    - Encryption is not available
-    - App is not unlocked
 
-    Raises:
-        LockedDataWriteError: If attempting to encrypt the locked placeholder
-    """
-    if not value:
-        return value
-    # Guard: never encrypt the locked placeholder - this would corrupt data
+async def require_write_key(conn) -> None:
+    rows = await conn.execute_fetchall(
+        "SELECT key,value FROM settings WHERE key IN ('encryption_enabled','encryption_key_hash')"
+    )
+    config = {key: json.loads(value) for key, value in rows}
+    verifier = config.get("encryption_key_hash")
+    if config.get("encryption_enabled", False) is False and verifier is None:
+        return
+    crypto = registry.get(Services.CRYPTO)
+    if (config.get("encryption_enabled") is not True or crypto is None or not crypto.is_available
+            or not crypto.is_unlocked or not isinstance(verifier, str) or not verifier.isascii()
+            or not crypto.verify_key(verifier)):
+        raise LockedDataWriteError("Unlock before writing protected data")
+
+
+def _encrypt_field(value: Optional[str], context: str) -> Optional[str]:
     if value == LOCKED_PLACEHOLDER:
-        raise LockedDataWriteError(
-            f"Cannot encrypt locked placeholder '{LOCKED_PLACEHOLDER}'. "
-            "This indicates an attempt to save data while app is locked."
-        )
+        raise LockedDataWriteError("Cannot store locked data")
     crypto = registry.get(Services.CRYPTO)
     if crypto is None:
         return value
-    return crypto.encrypt_if_unlocked(value)
+    if crypto.protection_enabled and (not crypto.is_unlocked or not crypto.is_available):
+        raise LockedDataWriteError("Unlock before writing protected data")
+    return crypto.encrypt_if_unlocked(value, context) if value else value
 
 
-def _decrypt_field(value: Optional[str]) -> Optional[str]:
-    """Decrypt a field value if it's encrypted.
-
-    Returns the original value if:
-    - Value is None or empty
-    - Value is not in encrypted format
-    - Decryption fails (wrong key, corrupted)
-    """
+def _decrypt_field(value: Optional[str], context: str) -> Optional[str]:
     if not value:
         return value
     crypto = registry.get(Services.CRYPTO)
     if crypto is None:
-        return value
-    return crypto.decrypt_if_encrypted(value)
+        return LOCKED_PLACEHOLDER if value.startswith(("ENC:1:", "ENC:2:")) else value
+    if crypto.protection_enabled and not crypto.is_encrypted(value):
+        return LOCKED_PLACEHOLDER
+    return crypto.decrypt_if_encrypted(value, context)
 
 
 def _is_encrypted(value: Optional[str]) -> bool:
@@ -83,8 +95,8 @@ def _deserialize_task_row(row) -> Dict[str, Any]:
     setting defaults for optional fields, and converting date strings.
     """
     task_dict = dict(row)
-    task_dict["title"] = _decrypt_field(task_dict.get("title", ""))
-    task_dict["notes"] = _decrypt_field(task_dict.get("notes", ""))
+    task_dict["title"] = _decrypt_field(task_dict.get("title", ""), f"tasks.title:{row['id']}")
+    task_dict["notes"] = _decrypt_field(task_dict.get("notes", ""), f"tasks.notes:{row['id']}")
     task_dict["recurrence_weekdays"] = json.loads(task_dict.get("recurrence_weekdays", "[]"))
     task_dict["reminder_weekdays"] = json.loads(task_dict.get("reminder_weekdays") or "[]")
     task_dict["recurrence_end_type"] = task_dict.get("recurrence_end_type", "never")
@@ -93,6 +105,7 @@ def _deserialize_task_row(row) -> Dict[str, Any]:
         task_dict["due_date"] = date.fromisoformat(task_dict["due_date"])
     if task_dict.get("recurrence_end_date"):
         task_dict["recurrence_end_date"] = date.fromisoformat(task_dict["recurrence_end_date"])
-    if task_dict.get("completed_at"):
-        task_dict["completed_at"] = datetime.fromisoformat(task_dict["completed_at"])
+    for key in ("completed_at", "created_at"):
+        if task_dict.get(key):
+            task_dict[key] = datetime.fromisoformat(task_dict[key])
     return task_dict

@@ -9,12 +9,13 @@ from typing import Callable, Optional
 from config import (
     COLORS,
     FONT_SIZE_SM,
-    FONT_SIZE_3XL,
+    FONT_SIZE_BASE,
     SPACING_SM,
     DURATION_KNOB_MIN_MINUTES,
     DURATION_KNOB_MAX_MINUTES,
 )
 from i18n import t
+from ui.helpers import format_duration
 
 CIRCULAR_SLIDER_AVAILABLE = False
 try:
@@ -64,7 +65,7 @@ class DurationKnob(ft.Container):
             self._circular.value = self._minutes
             self._circular.update()
         else:
-            self._duration_text.value = self._format_duration(self._minutes)
+            self._duration_text.value = format_duration(self._minutes)
             self._slider.value = self._minutes
             self._duration_text.update()
             self._slider.update()
@@ -86,6 +87,7 @@ class DurationKnob(ft.Container):
             size=self._size,
             label_formatter=self._format_duration_float,
             inner_text_color=COLORS["accent"],
+            inner_text_size=FONT_SIZE_BASE,
             progress_bar_width=12,
             track_width=8,
             handler_size=16,
@@ -131,8 +133,8 @@ class DurationKnob(ft.Container):
         divisions = (DURATION_KNOB_MAX_MINUTES - DURATION_KNOB_MIN_MINUTES) // 5
 
         self._duration_text = ft.Text(
-            self._format_duration(self._minutes),
-            size=FONT_SIZE_3XL,
+            format_duration(self._minutes),
+            size=FONT_SIZE_BASE,
             weight=ft.FontWeight.BOLD,
             color=COLORS["accent"],
             text_align=ft.TextAlign.CENTER,
@@ -157,9 +159,9 @@ class DurationKnob(ft.Container):
                 self._slider,
                 ft.Row(
                     [
-                        ft.Text("5m", size=FONT_SIZE_SM, color=COLORS["done_text"]),
+                        ft.Text(format_duration(DURATION_KNOB_MIN_MINUTES), size=FONT_SIZE_SM, color=COLORS["done_text"]),
                         ft.Container(expand=True),
-                        ft.Text("8h20m", size=FONT_SIZE_SM, color=COLORS["done_text"]),
+                        ft.Text(format_duration(DURATION_KNOB_MAX_MINUTES), size=FONT_SIZE_SM, color=COLORS["done_text"]),
                     ],
                 ),
             ],
@@ -176,7 +178,7 @@ class DurationKnob(ft.Container):
 
             if new_minutes != self._minutes:
                 self._minutes = new_minutes
-                self._duration_text.value = self._format_duration(self._minutes)
+                self._duration_text.value = format_duration(self._minutes)
                 self._duration_text.update()
                 if self._on_change:
                     self._on_change(self._minutes)
@@ -191,11 +193,4 @@ class DurationKnob(ft.Container):
 
     def _format_duration_float(self, minutes: float) -> str:
         """Format minutes for label_formatter (accepts float from slider)."""
-        return self._format_duration(int(minutes))
-
-    def _format_duration(self, minutes: int) -> str:
-        """Format minutes for display."""
-        if minutes < 60:
-            return f"{minutes}m"
-        h, m = divmod(minutes, 60)
-        return f"{h}h {m}m" if m > 0 else f"{h}h"
+        return format_duration(int(minutes))

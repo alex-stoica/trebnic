@@ -1,5 +1,7 @@
 from unittest.mock import Mock, AsyncMock
 
+import i18n
+import pytest
 from api import TrebnicAPI
 from database import db
 from ui.handlers.task_action_handler import TaskActionHandler
@@ -19,10 +21,14 @@ def handler(services):
 
 
 async def test_quarter_hour_completion_records_actual_time(services, monkeypatch):
+    monkeypatch.setattr(i18n, "_current_language", "ro")
     task = await TrebnicAPI(services).add_task("Work", estimated_seconds=3600)
     h = handler(services)
     h._show_completion_time(task)
     dialog = h._page.show_dialog.call_args.args[0]
+    assert dialog.actions[2].content == "Finalizare"
+    title, duration = dialog.content.content.controls[:2]
+    assert title.size >= duration.size
     monkeypatch.setattr(type(dialog), "update", lambda self: None)
     slider = dialog.content.content.controls[2]
     assert (slider.max - slider.min) / slider.divisions == 15
@@ -64,6 +70,18 @@ async def test_existing_time_bypasses_slider(services):
     h._do_complete_async.assert_awaited_once_with(task)
 
 
+async def test_inactivity_completion_uses_running_timer(services):
+    task = await TrebnicAPI(services).add_task("Timed work")
+    h = handler(services)
+    h._timer_ctrl.timer_svc.running = True
+    h._timer_ctrl.timer_svc.active_task = task
+    h._show_completion_time(task)
+    h._page.show_dialog.assert_not_called()
+    finish, selected = h._page.run_task.call_args.args
+    await finish(selected)
+    assert (await db.load_task_by_id(task.id))["is_done"]
+
+
 async def test_recurring_task_also_requests_duration(services):
     task = await TrebnicAPI(services).add_task("Daily")
     task.recurrent = True
@@ -74,6 +92,26 @@ async def test_recurring_task_also_requests_duration(services):
     await h._page.run_task.call_args.args[0]()
     h._show_completion_time.assert_called_once_with(task)
     h._do_complete_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize("with_time", [True, False])
+async def test_notification_dialog_open_before_restore_cannot_change_reused_task(services, with_time):
+    task = await TrebnicAPI(services).add_task("Original")
+    h = handler(services)
+    if with_time:
+        h._show_completion_time(task)
+    else:
+        h._on_fail(task)
+    dialog = h._page.show_dialog.call_args.args[0]
+    await db.import_all([], [{"title": "Replacement", "id": task.id}], [], [], {})
+    if with_time:
+        dialog.actions[-1].on_click(None)
+        finish, minutes = h._page.run_task.call_args.args
+        await finish(minutes)
+    else:
+        await dialog.actions[-1].on_click(None)
+    assert not (await db.load_task_by_id(task.id))["is_done"]
+    assert not await db.load_time_entries_for_task(task.id)
 
 
 async def test_retry_does_not_duplicate_saved_time(services, monkeypatch):

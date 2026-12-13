@@ -22,6 +22,9 @@ class TimeEntryService:
         """Save a running/heartbeat entry (no recompute). Returns the entry ID."""
         return await db.save_time_entry(entry.to_dict())
 
+    async def start_notification_timer(self, entry: TimeEntry, token: str) -> int | None:
+        return await db.start_notification_timer(entry.task_id, entry.start_time, token)
+
     async def delete_time_entry(self, entry_id: int) -> None:
         """Delete a time entry from the database (no recompute)."""
         await db.delete_time_entry(entry_id)

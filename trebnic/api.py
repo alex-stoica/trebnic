@@ -13,16 +13,19 @@ Usage:
     task = await api.add_task("Write docs")
     await api.complete_task(task, duration_seconds=3600)
 """
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional
 
-from config import RecurrenceFrequency
+from config import RecurrenceFrequency, normalize_color_scheme
 from core import ServiceContainer
 from services.logic import safe_parse_time
+from services.settings_service import SettingsService
 from database import db
 from events import AppEvent, event_bus
 from models.entities import DailyNote, Project, Task, TimeEntry
-from services.recurrence import calculate_next_recurrence_from_date
+from services.recurrence import RecurrenceRule
+from services.assistant_commands import AssistantCommands
 
 
 class TrebnicAPI:
@@ -34,6 +37,7 @@ class TrebnicAPI:
 
     def __init__(self, services: ServiceContainer) -> None:
         self._svc = services
+        self.assistant_commands = AssistantCommands(self)
 
     @property
     def state(self):
@@ -45,6 +49,7 @@ class TrebnicAPI:
         project_id: Optional[str] = None,
         estimated_seconds: int = 0,
         due_date: Optional[date] = None,
+        recurrence: Optional[RecurrenceRule] = None,
     ) -> Task:
         """Create a new pending task.
 
@@ -55,6 +60,7 @@ class TrebnicAPI:
             project_id=project_id,
             estimated_seconds=estimated_seconds,
             due_date=due_date,
+            recurrence=recurrence,
         )
         self._svc.state_manager.add_task(task)
         event_bus.emit(AppEvent.TASK_CREATED, task)
@@ -159,13 +165,7 @@ class TrebnicAPI:
         event_bus.emit(AppEvent.TASK_DELETED, task)
 
     async def add_task_note(self, task: Task, note: str) -> None:
-        previous = task.notes
-        task.notes = previous + "\n\n" + note if previous else note
-        try:
-            await self._svc.task.persist_task(task)
-        except Exception:
-            task.notes = previous
-            raise
+        await self._svc.task.append_note(task, note)
 
     async def log_time(
         self,
@@ -223,7 +223,7 @@ class TrebnicAPI:
             due_date=None,
             is_draft=True,
         )
-        task.id = await db.save_task(task.to_dict())
+        await self._svc.task.persist_task(task)
         return task
 
     async def get_drafts(self) -> List[Task]:
@@ -237,9 +237,7 @@ class TrebnicAPI:
         Sets is_draft=False, assigns a due date of today, persists,
         and adds the task to AppState.
         """
-        task.is_draft = False
-        task.due_date = date.today()
-        await self._svc.task.persist_task(task)
+        await self._svc.task.save_edit(task, replace(task, is_draft=False, due_date=date.today()))
         self._svc.state_manager.add_task(task)
         event_bus.emit(AppEvent.TASK_CREATED, task)
         return task
@@ -307,10 +305,11 @@ class TrebnicAPI:
         await self._svc.task.rename_task(task, new_title)
         event_bus.emit(AppEvent.TASK_RENAMED, task)
 
-    async def postpone_task(self, task: Task) -> date:
-        """Postpone a task by one day. Returns the new due date."""
+    async def postpone_task(self, task: Task) -> Optional[date]:
+        """Postpone one day, preserving undated reading."""
         new_date = await self._svc.task.postpone_task(task)
-        event_bus.emit(AppEvent.TASK_POSTPONED, task)
+        if new_date is not None:
+            event_bus.emit(AppEvent.TASK_POSTPONED, task)
         return new_date
 
     async def set_due_date(self, task: Task, due_date: Optional[date]) -> None:
@@ -367,35 +366,19 @@ class TrebnicAPI:
         from_completion: bool = False,
         until: Optional[date] = None,
     ) -> None:
-        """Set recurrence, filling an empty deadline."""
-        task.recurrent = True
-        task.recurrence_frequency = frequency
-        task.recurrence_interval = interval
-        task.recurrence_weekdays = weekdays or []
-        task.recurrence_from_completion = from_completion
-        task.recurrence_end_type = "on_date" if until else "never"
-        task.recurrence_end_date = until
+        """Set the schedule and its first due date."""
+        rule = RecurrenceRule(frequency, interval, tuple(weekdays or ()), from_completion, until)
+        candidate = rule.apply(task)
 
-        if task.due_date is None:
-            base_date = date.today() - timedelta(days=1)
-            next_date = calculate_next_recurrence_from_date(task, base_date)
-            if next_date:
-                task.due_date = next_date
-
-        await self._svc.task.persist_task(task)
+        await self._svc.task.save_edit(task, candidate)
         event_bus.emit(AppEvent.TASK_UPDATED, task)
 
     async def clear_recurrence(self, task: Task) -> None:
         """Remove recurrence from a task."""
-        task.recurrent = False
-        task.recurrence_interval = 1
-        task.recurrence_frequency = RecurrenceFrequency.WEEKS
-        task.recurrence_weekdays = []
-        task.recurrence_from_completion = False
-        task.recurrence_end_type = "never"
-        task.recurrence_end_date = None
-
-        await self._svc.task.persist_task(task)
+        candidate = replace(task, recurrent=False, recurrence_interval=1,
+                            recurrence_frequency=RecurrenceFrequency.WEEKS, recurrence_weekdays=[],
+                            recurrence_from_completion=False, recurrence_end_type="never", recurrence_end_date=None)
+        await self._svc.task.save_edit(task, candidate)
         event_bus.emit(AppEvent.TASK_UPDATED, task)
 
     # -----------------------------------------------------------------------
@@ -403,8 +386,9 @@ class TrebnicAPI:
     # -----------------------------------------------------------------------
 
     _SAFE_SETTINGS = {
-        "default_estimated_minutes", "email_weekly_stats", "language",
+        "default_estimated_minutes", "email_weekly_stats", "language", "color_scheme",
         "notifications_enabled", "notify_timer_complete",
+        "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
         "daily_digest_enabled", "daily_digest_time",
         "evening_preview_enabled", "evening_preview_time",
         "overdue_nudge_enabled", "overdue_nudge_time",
@@ -445,6 +429,7 @@ class TrebnicAPI:
 
         return {
             "version": 1,
+            "field_format": "plaintext",
             "exported_at": datetime.now().isoformat(),
             "projects": projects,
             "tasks": tasks,
@@ -453,19 +438,12 @@ class TrebnicAPI:
             "settings": settings,
         }
 
-    async def import_data(self, data: Dict[str, Any]) -> Dict[str, int]:
-        """Validate and import a full snapshot, replacing all existing data.
+    async def import_data(self, data: Dict[str, Any], *, backup_password: Optional[str] = None) -> Dict[str, int]:
+        """Replace data from a full snapshot and return counts. Invalid input raises ValueError."""
+        db.validate_backup_shape(data)
 
-        Returns a summary dict with counts of imported entities.
-        Raises ``ValueError`` on validation failures.
-        """
-        # --- validation ---
-        version = data.get("version")
-        if version != 1:
-            raise ValueError(f"Unsupported export version: {version}")
-
-        projects = data.get("projects", [])
-        tasks = data.get("tasks", [])
+        projects = data["projects"]
+        tasks = data["tasks"]
         time_entries = data.get("time_entries", [])
         daily_notes = data.get("daily_notes", [])
         settings = data.get("settings", {})
@@ -484,16 +462,15 @@ class TrebnicAPI:
             if e.get("task_id") not in task_ids:
                 raise ValueError(f"Time entry references unknown task_id {e.get('task_id')}")
 
-        # --- filter settings to allow-list ---
-        safe_settings = {k: v for k, v in settings.items() if k in self._SAFE_SETTINGS}
-
-        # --- import ---
         await db.import_all(
             projects=projects,
             tasks=tasks,
             time_entries=time_entries,
             daily_notes=daily_notes,
-            settings=safe_settings,
+            settings=settings,
+            stored_fields=db.backup_uses_stored_fields(data),
+            backup_password=backup_password,
+            allowed_settings=self._SAFE_SETTINGS,
         )
 
         # --- reload in-memory state directly (skip seed_default_data) ---
@@ -513,8 +490,10 @@ class TrebnicAPI:
 
         self._svc.state.default_estimated_minutes = await db.get_setting("default_estimated_minutes", 15)
         self._svc.state.language = await db.get_setting("language", "en")
+        self._svc.state.color_scheme = normalize_color_scheme(await db.get_setting("color_scheme"))
         self._svc.state.notifications_enabled = await db.get_setting("notifications_enabled", False)
         self._svc.state.notify_timer_complete = await db.get_setting("notify_timer_complete", True)
+        await SettingsService.load_quiet_hours(self._svc.state)
         self._svc.state.daily_digest_enabled = await db.get_setting("daily_digest_enabled", True)
         digest_time_str = await db.get_setting("daily_digest_time", "08:00")
         self._svc.state.daily_digest_time = safe_parse_time(digest_time_str, "08:00")
@@ -535,5 +514,5 @@ class TrebnicAPI:
             "tasks": len(tasks),
             "time_entries": len(time_entries),
             "daily_notes": len(daily_notes),
-            "settings": len(safe_settings),
+            "settings": len(self._SAFE_SETTINGS.intersection(settings)),
         }

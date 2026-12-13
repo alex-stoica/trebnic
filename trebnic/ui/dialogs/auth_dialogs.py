@@ -13,7 +13,7 @@ from typing import Callable, Optional, Awaitable
 from config import (
     COLORS, BORDER_RADIUS, DIALOG_WIDTH_LG,
     PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH,
-    FONT_SIZE_SM, FONT_SIZE_MD, SPACING_MD, SPACING_LG,
+    FONT_SIZE_SM, FONT_SIZE_LG, SPACING_MD, SPACING_LG,
 )
 from database import DatabaseError
 from i18n import t
@@ -107,6 +107,9 @@ def open_unlock_dialog(
                 error_text.visible = True
                 password_field.value = ""
                 password_field.focus()
+        except (DatabaseError, OSError, ValueError):
+            error_text.value = t("failed")
+            error_text.visible = True
         finally:
             loading.visible = False
             page.update()
@@ -119,7 +122,7 @@ def open_unlock_dialog(
             ft.Icon(ft.Icons.LOCK_OUTLINE, size=48, color=COLORS["accent"]),
             ft.Text(
                 t("your_data_is_encrypted"),
-                size=FONT_SIZE_MD,
+                size=FONT_SIZE_LG,
                 color=COLORS["done_text"],
                 text_align=ft.TextAlign.CENTER,
             ),
@@ -153,7 +156,7 @@ def open_unlock_dialog(
                         t("unlock"),
                         icon=ft.Icons.LOCK_OPEN,
                         bgcolor=COLORS["accent"],
-                        color=COLORS["white"],
+                        color=COLORS["on_accent"],
                         on_click=lambda e: page.run_task(handle_unlock),
                     ),
                 ],
@@ -233,7 +236,7 @@ def open_setup_password_dialog(
             ft.Icon(ft.Icons.SECURITY, size=48, color=COLORS["accent"]),
             ft.Text(
                 t("protect_data_with_encryption"),
-                size=FONT_SIZE_MD,
+                size=FONT_SIZE_LG,
                 weight=ft.FontWeight.BOLD,
             ),
             ft.Text(
@@ -285,7 +288,7 @@ def open_setup_password_dialog(
                         t("enable_encryption"),
                         icon=ft.Icons.LOCK,
                         bgcolor=COLORS["accent"],
-                        color=COLORS["white"],
+                        color=COLORS["on_accent"],
                         on_click=lambda e: page.run_task(handle_setup),
                     ),
                 ],
@@ -383,7 +386,7 @@ def open_change_password_dialog(
                     ft.Button(
                         t("change_password"),
                         bgcolor=COLORS["accent"],
-                        color=COLORS["white"],
+                        color=COLORS["on_accent"],
                         on_click=lambda e: page.run_task(handle_change),
                     ),
                 ],
@@ -448,7 +451,7 @@ def _open_disable_confirmation(
             ft.Icon(ft.Icons.WARNING_AMBER, size=48, color=COLORS["danger"]),
             ft.Text(
                 t("disable_encryption_warning"),
-                size=FONT_SIZE_MD,
+                size=FONT_SIZE_LG,
                 color=COLORS["danger"],
                 text_align=ft.TextAlign.CENTER,
             ),
@@ -621,7 +624,7 @@ def open_encryption_settings_dialog(
                 t("set_up_encryption"),
                 icon=ft.Icons.LOCK,
                 bgcolor=COLORS["accent"],
-                color=COLORS["white"],
+                color=COLORS["on_accent"],
                 on_click=lambda e: (page.pop_dialog(), on_setup()),
             ),
         ]

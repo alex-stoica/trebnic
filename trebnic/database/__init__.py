@@ -8,6 +8,7 @@ DB_PATH: Path = _DEFAULT_DB_PATH
 # Re-export helpers so consumer code doesn't need to change imports
 from database.helpers import (  # noqa: E402
     DatabaseError,
+    BackupPasswordRequired,
     LockedDataWriteError,
     LOCKED_PLACEHOLDER,
     _encrypt_field,
