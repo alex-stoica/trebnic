@@ -21,10 +21,11 @@ async def test_auth_ready_before_notification_start(monkeypatch, encrypted, unlo
     initializer.components.auth_ctrl = auth
     for name in (
         "_register_core_services", "_setup_page", "_init_auth", "_init_navigation",
-        "_init_ui_components", "_init_timer_controller", "_init_task_handler",
+        "_init_ui_components", "_init_task_handler",
     ):
         monkeypatch.setattr(initializer, name, Mock())
     monkeypatch.setattr(initializer, "_init_services", AsyncMock())
+    monkeypatch.setattr(initializer, "_init_timer_controller", AsyncMock())
     monkeypatch.setattr(NotificationService, "_instance", None)
     service = NotificationService()
     monkeypatch.setattr(app_initializer, "notification_service", service)

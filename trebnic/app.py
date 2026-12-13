@@ -15,7 +15,7 @@ from database import db
 from events import event_bus, AppEvent, Subscription
 from i18n import t
 from services.notification_service import notification_service
-from ui.components import ProjectSidebarItem, TimerWidget
+from ui.components import ProjectSidebarItem
 from ui.components.project_controls import project_label
 from ui.helpers import guard_task_action
 from ui.app_initializer import AppInitializer, apply_page_locale, apply_page_palette
@@ -38,9 +38,6 @@ class TrebnicApp:
 
         # Wire calendar update callback
         self.calendar_view.on_update = self._on_calendar_update
-
-        self.timer_widget = TimerWidget(self._on_timer_stop)
-        self.timer_ctrl.timer_widget = self.timer_widget
 
         self._subscribe_to_events()
         self._create_controller()
@@ -194,13 +191,12 @@ class TrebnicApp:
     def _on_refresh_ui(self, data: Any) -> None:
         """Handle UI refresh events."""
         async def _refresh() -> None:
-            # Always refresh state.tasks from DB so calendar has fresh data
-            await self.service.refresh_state_tasks()
-            self.tasks_view.refresh()
-            # Also refresh calendar view if it's currently displayed
+            if self.state.selected_nav != NavItem.CALENDAR or self.state.current_page != PageType.TASKS:
+                await self.service.refresh_state_tasks()
             if self.state.selected_nav == NavItem.CALENDAR:
                 await self.update_content()
-            self.page.update()
+            else:
+                await self.tasks_view._refresh_async()
 
         self.page.run_task(_refresh)
 
@@ -392,10 +388,6 @@ class TrebnicApp:
             self.settings_menu.items = self._get_settings_items()
         self.event_bus.emit(AppEvent.PROJECT_UPDATED)
         self.page.update()
-
-    def _on_timer_stop(self, e: ft.ControlEvent) -> None:
-        """Handle timer stop button click - delegates to timer controller."""
-        self.timer_ctrl.on_timer_stop(e)
 
     async def update_content(self) -> None:
         """Update the main content area based on current state."""

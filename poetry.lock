@@ -598,18 +598,23 @@ mcp = ["flet-mcp"]
 
 [[package]]
 name = "flet-movable"
-version = "0.2.0"
-description = "Native bounded dragging for Flet controls"
+version = "0.3.0"
+description = "Drag Flet controls within bounds, snap to a grid or dock to an edge"
 optional = false
 python-versions = ">=3.13"
 groups = ["main"]
-files = [
-    {file = "flet_movable-0.2.0-py3-none-any.whl", hash = "sha256:52416fa9c117580086ccdeb988165c6c602e7e417da4444ab062e905d7461e04"},
-    {file = "flet_movable-0.2.0.tar.gz", hash = "sha256:cc652753bffba2097361ed5ac4358938a0faa7ed033088294df6504b219363d7"},
-]
+files = []
+develop = false
 
 [package.dependencies]
 flet = ">=1.1.0,<1.2"
+
+[package.source]
+type = "git"
+url = "https://github.com/alex-stoica/flet-movable.git"
+reference = "aa2ffae576481c94a037e4dd7c3f32ab295e5c53"
+resolved_reference = "aa2ffae576481c94a037e4dd7c3f32ab295e5c53"
+subdirectory = "flet_movable"
 
 [[package]]
 name = "flet-platform-assets"
@@ -1736,4 +1741,4 @@ dev = ["flet-cli", "pytest", "pytest-asyncio"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14"
-content-hash = "f885f93b36d2f50dcfd81f460199f8bcab1fed318dcae410112fcc08edd85049"
+content-hash = "15341c2e782268240aed91832aadfb9553c54684d159fb9f26884e3d0b7b7ea1"

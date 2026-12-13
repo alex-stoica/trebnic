@@ -1,17 +1,23 @@
 import asyncio
 import json
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
 
 from api import TrebnicAPI
+from app import TrebnicApp
+from config import NavItem, PageType
 from database import DatabaseError, db
 from events import AppEvent, event_bus
-from models.entities import Task, TimeEntry
+from models.entities import AppState, Task, TimeEntry
 from services.notification_service import NotificationService
 from services.timer import TimerService
+from ui.app_initializer import AppInitializer
+from ui.helpers import SnackService
+from ui.pages.task_view import TasksView
 from ui.timer_controller import TimerController
 
 
@@ -159,6 +165,128 @@ async def test_restart_has_only_one_ticking_loop(timer_env):
     assert sum(not job.done() for job in jobs) == 1
 
 
+async def test_timer_position_survives_database_reopen(services, tmp_path, monkeypatch):
+    import database
+
+    await db.close()
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "positions.db")
+    db._initialized = False
+    await db.init_db()
+
+    monkeypatch.setattr(TrebnicApp, "_build_layout", Mock())
+
+    async def open_timer():
+        init = AppInitializer(Mock())
+        components = init.components
+        components.timer_svc = TimerService()
+        components.settings_service = services.settings
+        components.state = AppState()
+        components.service, components.calendar_view, components.nav_manager = Mock(), Mock(), Mock()
+        components.chatgpt_bridge = Mock()
+        await init._init_timer_controller()
+        app = TrebnicApp(init.page, components)
+        app._unsubscribe_all()
+        assert app.timer_widget is components.timer_widget is app.timer_ctrl.timer_widget
+        return app.timer_ctrl
+
+    first = await open_timer()
+    try:
+        movable = first.timer_widget.movable
+        assert (movable.x, movable.y) == (152, 590)
+        assert movable.on_move_cancel is None
+        await movable.on_move_end(SimpleNamespace(data={"x": 20, "y": 42}))
+        await movable.on_move_end(SimpleNamespace(data='{"x":0,"y":89.5}'))
+        await movable.on_move_end(SimpleNamespace(data='{"x":10}'))
+    finally:
+        first.cleanup()
+        await db.close()
+
+    second = await open_timer()
+    try:
+        assert second.timer_widget is not first.timer_widget
+        second.timer_widget.start("Restored")
+        restored = second.timer_widget.movable
+        assert (restored.x, restored.y) == (0, 89.5)
+    finally:
+        second.cleanup()
+
+
+@pytest.mark.parametrize("value", [
+    "invalid", [], {"x": -1, "y": 5}, {"x": True, "y": 3},
+    {"x": 10, "y": float("inf")}, {"x": 0, "y": float("nan")},
+])
+async def test_invalid_timer_position_uses_defaults(value):
+    ctrl = TimerController(Mock(), TimerService(), Mock())
+    try:
+        settings = AsyncMock()
+        settings.get_setting.return_value = value
+        await ctrl.bind_position(settings)
+        surface = ctrl.timer_widget.movable
+        assert (surface.x, surface.y) == (152, 590)
+        await surface.on_move_end(SimpleNamespace(data=value))
+        settings.set_setting.assert_not_awaited()
+    finally:
+        ctrl.cleanup()
+
+
+async def test_position_storage_failure_does_not_disable_timer():
+    settings = AsyncMock()
+    settings.get_setting.side_effect = DatabaseError("read")
+    settings.set_setting.side_effect = DatabaseError("write")
+    ctrl = TimerController(Mock(), TimerService(), Mock())
+    try:
+        await ctrl.bind_position(settings)
+        await ctrl.timer_widget.movable.on_move_end(SimpleNamespace(data={"x": 9, "y": 40}))
+        settings.set_setting.assert_awaited_once()
+        ctrl.timer_widget.start("Still usable")
+        assert ctrl.timer_widget.visible
+    finally:
+        ctrl.cleanup()
+
+
+@pytest.mark.parametrize("elapsed", [1, 120])
+@pytest.mark.parametrize("nav", [NavItem.TODAY, NavItem.CALENDAR])
+async def test_stop_hides_once_and_refreshes_once(timer_env, elapsed, nav, monkeypatch):
+    timer, _, _, _, _ = timer_env
+    app = TrebnicApp.__new__(TrebnicApp)
+    app.state = AppState(selected_nav=nav, current_page=PageType.TASKS)
+    app.service = Mock(refresh_state_tasks=AsyncMock(), get_filtered_tasks=AsyncMock(return_value=([], [])))
+    app.page = Mock(overlay=[])
+    app.page_content = Mock()
+    app.calendar_view = Mock(get_visible_range=Mock(return_value=(None, None)), _load_note_dates=AsyncMock())
+    snack = SnackService(app.page)
+    app.tasks_view = TasksView(app.page, app.state, app.service, snack)
+    app.tasks_view.build()
+    pending = []
+    app.page.run_task.side_effect = lambda fn: pending.append(fn)
+    monkeypatch.setattr("ui.timer_controller.notification_service.show_immediate", AsyncMock())
+    sub = event_bus.subscribe(AppEvent.REFRESH_UI, app._on_refresh_ui)
+    ctrl = TimerController(app.page, timer, snack)
+    widget = ctrl.timer_widget
+    widget.update = Mock()
+    try:
+        assert timer.start(task())
+        assert widget.visible
+        widget.update.reset_mock()
+        Clock.value += timedelta(seconds=elapsed)
+        widget.stop_button.on_click(None)
+        assert not widget.visible and not timer.running
+        await timer.wait_closed()
+        for fn in pending:
+            await fn()
+        widget.update.assert_called_once_with()
+        assert snack.snack.open
+        app.page.update.assert_called_once_with()
+        app.service.refresh_state_tasks.assert_awaited_once()
+        if nav == NavItem.CALENDAR:
+            app.calendar_view.build.assert_called_once_with()
+        else:
+            app.service.get_filtered_tasks.assert_awaited_once()
+    finally:
+        sub.unsubscribe()
+        ctrl.cleanup()
+
+
 async def test_delayed_stop_does_not_hide_new_timer(timer_env):
     timer, store, _, _, _ = timer_env
     widget, page, snack = Mock(), Mock(), Mock()
@@ -209,7 +337,7 @@ async def test_short_session_shows_explanation(timer_env):
     Clock.value += timedelta(seconds=59)
     timer.stop()
     await timer.wait_closed()
-    snack.show.assert_called_with(t("timer_discarded"))
+    snack.show.assert_called_once_with(t("timer_discarded"), update=False)
     controller.cleanup()
 
 

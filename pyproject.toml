@@ -22,7 +22,7 @@ classifiers = [
 dependencies = [
     "flet (==1.1.2)",
     "flet-secure-storage (==1.1.2)",
-    "flet-movable (==0.2.0)",
+    "flet-movable @ git+https://github.com/alex-stoica/flet-movable.git@aa2ffae576481c94a037e4dd7c3f32ab295e5c53#subdirectory=flet_movable",
     "msgpack>=1.2.4,<2",
     "aiosqlite>=0.19.0",
     "cryptography==50.0.2",

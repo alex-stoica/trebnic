@@ -113,7 +113,7 @@ class AppInitializer:
         await self.components.auth_ctrl.initialize()
         self._init_navigation()
         self._init_ui_components()
-        self._init_timer_controller()
+        await self._init_timer_controller()
         self._init_task_handler()
         return self.components
 
@@ -263,8 +263,6 @@ class AppInitializer:
             state_manager=self.components.state_manager,
         )
 
-        self.components.timer_widget = TimerWidget(lambda e: None)
-
         # Claude chat service and view
         svc_container = ServiceContainer(
             state=state,
@@ -286,7 +284,7 @@ class AppInitializer:
             self.page, state, self.components.claude_service, snack, nav_manager.navigate_to,
         )
     
-    def _init_timer_controller(self) -> None:
+    async def _init_timer_controller(self) -> None:
         """Initialize the timer controller.
 
         Injects dependencies into the timer service first, then creates the
@@ -303,8 +301,9 @@ class AppInitializer:
             page=self.page,
             timer_svc=self.components.timer_svc,
             snack=self.components.snack,
-            timer_widget=self.components.timer_widget,
         )
+        self.components.timer_widget = self.components.timer_ctrl.timer_widget
+        await self.components.timer_ctrl.bind_position(self.components.settings_service)
 
     def start_notifications(self) -> None:
         """Register Android tap replay after the app subscribes."""
