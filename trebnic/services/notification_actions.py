@@ -148,9 +148,13 @@ async def listen(service):
     async def receive(reader, writer):
         try:
             event = json.loads(await asyncio.wait_for(reader.readline(), 10))
-            result = "locked" if service._is_app_locked() else await apply_action(event, live=True)
-            if result in ("done", "postponed", "applied"):
-                await service._run_reschedule_now()
+            if event.get("renew") is True:
+                result = "renew"
+            else:
+                result = "locked" if service._is_app_locked() else await apply_action(event, live=True)
+            if result in ("done", "postponed", "applied", "renew"):
+                if await service._run_reschedule_now() is False:
+                    result = "locked"
             writer.write(b"locked\n" if result == "locked" else b"ok\n")
             await writer.drain()
         finally:
@@ -159,21 +163,29 @@ async def listen(service):
     return await asyncio.start_unix_server(receive, path=path)
 
 
+async def renew(item):
+    await _dispatch({"renew": True})
+
+
 async def handle(item):
+    await _dispatch(item.payload)
+
+
+async def _dispatch(payload):
     from flet_android_background import RetryWork
 
     try:
         try:
             reader, writer = await asyncio.open_unix_connection(_socket_path())
         except (FileNotFoundError, ConnectionRefusedError):
-            result = await apply_action(item.payload)
+            result = "renew" if payload.get("renew") is True else await apply_action(payload)
             if result == "locked":
                 raise RetryWork()
-            if result in ("done", "postponed", "applied"):
-                await _rebuild_alarms(item.payload)
+            if result in ("done", "postponed", "applied", "renew"):
+                await _rebuild_alarms(payload)
         else:
             try:
-                writer.write(json.dumps(item.payload).encode() + b"\n")
+                writer.write(json.dumps(payload).encode() + b"\n")
                 await writer.drain()
                 if await asyncio.wait_for(reader.readline(), 30) != b"ok\n":
                     raise RetryWork()
@@ -199,4 +211,6 @@ async def _rebuild_alarms(event):
         service._get_state = lambda: state
         service._lock_state_provider = lambda: protected
         service._headless_actions = not protected
-        await service._schedule_all_digests()
+        if await service._schedule_all_digests() is False:
+            from flet_android_background import RetryWork
+            raise RetryWork()

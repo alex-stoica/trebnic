@@ -67,7 +67,8 @@ async def test_custom_alarms_cancel_after_completion_or_disabling(services, monk
     assert task.id == schedule.call_args.args[4]
     assert not await svc._load_task_nudge_candidates(task.due_date)
     await api.complete_task(task)
-    await svc._cancel_custom_reminders()
+    monkeypatch.setattr(svc, "_present_alarm_ids", AsyncMock(return_value={notification_id}))
+    await svc._prune_alarms()
     cancel.assert_awaited_once_with(notification_id)
     schedule.reset_mock()
     await svc._schedule_custom_reminders()

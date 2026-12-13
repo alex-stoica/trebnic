@@ -1,19 +1,10 @@
 import asyncio
-import json
-import logging
 
 import flet as ft
 from datetime import date
 from typing import Callable, Optional
 
 import httpx
-
-try:
-    from flet_stt import FletStt, SttError
-    STT_AVAILABLE = True
-except ImportError:
-    STT_AVAILABLE = False
-    SttError = None
 
 from config import COLORS, NavItem, PageType, FONT_SIZE_BASE, FONT_SIZE_LG, FONT_SIZE_XL, FONT_SIZE_2XL, SPACING_LG
 from database import DatabaseError
@@ -22,9 +13,8 @@ from models.entities import AppState
 from services.claude_service import load_api_key, refine_note
 from services.daily_notes_service import DailyNoteService
 from ui.dialogs.base import open_dialog
-from ui.helpers import DictationDraft, SnackService, danger_btn, friendly_http_error
-
-logger = logging.getLogger(__name__)
+from ui.voice_input import VoiceInput
+from ui.helpers import SnackService, danger_btn, friendly_http_error
 
 
 class NoteEditorView:
@@ -37,6 +27,7 @@ class NoteEditorView:
         daily_notes_service: DailyNoteService,
         snack: SnackService,
         navigate: Callable[[PageType], None],
+        voice: VoiceInput | None = None,
     ) -> None:
         self.page = page
         self.state = state
@@ -51,24 +42,10 @@ class NoteEditorView:
         self._original_content: str = ""
         self._save_failed = False
 
-        # Speech-to-text for refine field
-        self._stt_initialized: bool = False
-        self._stt_listening: bool = False
-        self._dictation_draft: Optional[DictationDraft] = None
+        self.voice = voice or VoiceInput(snack)
         self._mic_btn: Optional[ft.IconButton] = None
 
-        if STT_AVAILABLE:
-            self._stt = FletStt(
-                on_result=self._on_stt_result,
-                on_error=self._on_stt_error,
-                on_status=self._on_stt_status,
-            )
-            self.page.services.append(self._stt)
-        else:
-            self._stt: Optional[FletStt] = None
-
     def build(self) -> ft.Column:
-        self._dictation_draft = None
         note_date = self.state.editing_note_date or date.today()
         self.note_date = self.state.editing_note_date = note_date
         self._data_generation = self._svc.data_generation
@@ -203,7 +180,6 @@ class NoteEditorView:
         await self._save_draft(event.control)
 
     def discard_draft(self) -> None:
-        self._dictation_draft = None
         self._refine_field = self._mic_btn = None
         self._note_field = None
         self.note_date = None
@@ -212,6 +188,8 @@ class NoteEditorView:
         return await self._save_draft(self._note_field)
 
     async def finish_editing(self) -> bool:
+        if self.voice.field is self._refine_field:
+            await self.voice.cancel()
         return await self._save_draft(self._note_field, leaving=True)
 
     async def _save_draft(self, field: Optional[ft.TextField], *, leaving: bool = False) -> bool:
@@ -241,75 +219,8 @@ class NoteEditorView:
 
     # ── Speech-to-text ────────────────────────────────────────────────
 
-    def _on_stt_result(self, e: ft.ControlEvent) -> None:
-        data = json.loads(e.data)
-        if self._dictation_draft:
-            self._dictation_draft.apply(data.get("text", ""))
-        if data.get("final", False):
-            self._set_mic_state(False)
-
-    def _on_stt_error(self, e: ft.ControlEvent) -> None:
-        data = json.loads(e.data)
-        logger.error("STT error (note editor): %s", data)
-        self._set_mic_state(False)
-        error_msg = data.get("error", "")
-        if error_msg:
-            self.snack.show(f"{t('stt_error')}: {error_msg}", COLORS["danger"])
-
-    def _on_stt_status(self, e: ft.ControlEvent) -> None:
-        data = json.loads(e.data)
-        status = data.get("status")
-        if status in ("listening", "done"):
-            self._set_mic_state(status == "listening")
-
-    def _set_mic_state(self, listening: bool) -> None:
-        self._stt_listening = listening
-        if not listening:
-            self._dictation_draft = None
-        if self._mic_btn:
-            self._mic_btn.icon = ft.Icons.STOP_CIRCLE if listening else ft.Icons.MIC
-            self._mic_btn.icon_color = COLORS["danger"] if listening else COLORS["accent"]
-            self._mic_btn.update()
-
     async def _on_mic_tap(self, e: Optional[ft.ControlEvent] = None) -> None:
-        if not STT_AVAILABLE:
-            self.snack.show(t("stt_not_available"), COLORS["danger"])
-            return
-        try:
-            if self._stt_listening:
-                await self._stt.stop()
-                return
-
-            if self._refine_field is None:
-                return
-            self._dictation_draft = DictationDraft(self._refine_field)
-            self._set_mic_state(True)
-
-            if not self._stt_initialized:
-                try:
-                    available = await asyncio.wait_for(self._stt.initialize(), timeout=5.0)
-                except asyncio.TimeoutError:
-                    self._set_mic_state(False)
-                    self.snack.show(t("stt_not_available"), COLORS["danger"])
-                    return
-                if not available:
-                    self._set_mic_state(False)
-                    self.snack.show(t("stt_not_available"), COLORS["danger"])
-                    return
-                self._stt_initialized = True
-
-            if self._dictation_draft is None:
-                self._set_mic_state(False)
-                return
-            await self._stt.listen(partial_results=True, listen_mode="dictation", on_device=False)
-        except SttError as exc:
-            logger.error("STT SttError (note editor): %s", exc)
-            self._set_mic_state(False)
-            self.snack.show(f"{t('stt_error')}: {exc}", COLORS["danger"])
-        except Exception as exc:
-            logger.exception("STT mic tap error (note editor)")
-            self._set_mic_state(False)
-            self.snack.show(f"{t('stt_error')}: {exc}", COLORS["danger"])
+        await self.voice.toggle(self._refine_field, self._mic_btn)
 
     async def _on_refine_tap(self, e: Optional[ft.ControlEvent] = None) -> None:
         await self._refine_async()
@@ -326,15 +237,22 @@ class NoteEditorView:
         if not content:
             self.snack.show(t("note_empty_for_refine"), COLORS["danger"])
             return
-        self._dictation_draft = None
         self._refine_btn.disabled = True
+        submitted = self._refine_field.value
+        if self.voice.field is self._refine_field:
+            self._refine_field.value = ""
+            await self.voice.cancel()
+            if field is not self._note_field:
+                return
+            if not self._refine_field.value:
+                self._refine_field.value = submitted
         self._refine_field.hint_text = t("refining_note")
         self.page.update()
         try:
             refined = await refine_note(content, instruction)
             if field is self._note_field and (field.value or "").strip() == content:
                 field.value = refined
-                if (self._refine_field.value or "").strip() == instruction:
+                if self._refine_field.value == submitted:
                     self._refine_field.value = ""
                 await self._save_draft(field)
         except ValueError as err:

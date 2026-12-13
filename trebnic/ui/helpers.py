@@ -23,24 +23,6 @@ def guard_task_action(action, *, generation=None, on_stale=None):
     return guarded
 
 
-class DictationDraft:
-    def __init__(self, field: ft.TextField):
-        self.field = field
-        self.prefix = field.value or ""
-        self.preview: str | None = self.prefix
-
-    def apply(self, text: str) -> None:
-        if self.preview != (self.field.value or ""):
-            self.preview = None
-            return
-        words = text.strip()
-        if words:
-            space = " " if self.prefix and not self.prefix[-1].isspace() and words[0] not in ".,!?;:" else ""
-            self.preview = self.prefix + space + words
-            self.field.value = self.preview
-            self.field.update()
-
-
 def form_dropdown(*, value, options, label=None, on_select=None) -> ft.Dropdown:
     return ft.Dropdown(
         value=value, options=options, label=label, on_select=on_select,

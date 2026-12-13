@@ -395,16 +395,18 @@ async def test_exact_reminder_falls_back_if_android_revokes_permission(svc, brid
 @pytest.mark.asyncio
 async def test_disabling_notifications_cancels_the_entire_horizon(svc, bridge, monkeypatch, services):
     monkeypatch.setattr(svc, "_is_notifications_enabled", lambda: False)
-    await svc._schedule_all_digests()
-    calls = bridge.call_args_list
-    assert all(c.kwargs["method_name"] == "cancel" for c in calls)
-    cancelled = {c.kwargs["arguments"]["id"] for c in calls}
     expected = {
         base + day * 1000
         for base in (9000, 9001, 9002, 10000, 10001, 10002, 10099, 20000, 20001, 20002, 20099)
         for day in range(7)
     }
-    assert cancelled == expected | {9004, 9005}
+    bridge.side_effect = lambda **kw: {
+        "get_pending_notifications": json.dumps([{"id": i} for i in expected]),
+        "get_active_notifications": '[{"id":9004},{"id":9005},{"id":9003}]',
+    }.get(kw["method_name"], "ok")
+    assert await svc._schedule_all_digests()
+    cancelled = [c.kwargs["arguments"]["id"] for c in bridge.call_args_list if c.kwargs["method_name"] == "cancel"]
+    assert cancelled == sorted(expected | {9004, 9005})
 
 
 @pytest.mark.asyncio

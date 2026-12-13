@@ -91,6 +91,11 @@ async def test_stale_notification_preserves_other_task_alarms(services, monkeypa
             alarms[args[0]] = payload["task_id"]
         return True
 
+    async def inventory():
+        return set(alarms)
+
+    monkeypatch.setattr(svc, "_present_alarm_ids", inventory)
+
     async def cancel(notification_id):
         alarms.pop(notification_id, None)
 

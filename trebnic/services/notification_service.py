@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 import threading
 from uuid import uuid4
 from flet import PagePlatform
@@ -39,6 +40,15 @@ SCHEDULER_INTERVAL_SECONDS = 60
 RESCHEDULE_DEBOUNCE_SECONDS = 2.0
 RESCHEDULE_STALE_SECONDS = 15 * 60
 _LEGACY_TASK_NUDGE_IDS = (10000, 10001, 10002, 10099)
+_FIXED_ALARM_IDS = frozenset({
+    UNASSIGNED_REVIEW_NOTIFICATION_ID, READING_NOTIFICATION_ID,
+    *(base + day * NOTIFICATION_HORIZON_STRIDE
+      for base in (DIGEST_NOTIFICATION_ID, PREVIEW_NOTIFICATION_ID, OVERDUE_NOTIFICATION_ID,
+                   *_LEGACY_TASK_NUDGE_IDS, TASK_NUDGE_SUMMARY_NOTIFICATION_ID,
+                   *range(TASK_NUDGE_NOTIFICATION_ID, TASK_NUDGE_NOTIFICATION_ID + TASK_NUDGE_MAX_PER_DAY))
+      for day in range(NOTIFICATION_HORIZON_DAYS)),
+})
+_ALARM_KEYS = ("custom_reminder_alarm_ids", "inactivity_alarm_ids")
 
 
 class OverdueDigestResult(Enum):
@@ -115,6 +125,9 @@ class NotificationService:
         self._reschedule_dirty = False
         self._reschedule_debounce_seconds = RESCHEDULE_DEBOUNCE_SECONDS
         self._last_reschedule_at: Optional[datetime] = None
+        self._renewal_enabled = None
+        self._scheduled_ids = None
+        self._failed_ids = set()
 
         self._initialized = True
 
@@ -297,24 +310,61 @@ class NotificationService:
                 return
         self._headless_actions = True
 
-    async def _run_reschedule_now(self) -> None:
+    async def _sync_renewal(self):
+        if self._backend != NotificationBackend.FLET_EXTENSION or os.getenv("FLET_PLATFORM") != "android":
+            return
+        from flet_android_background import ForegroundService
+        from services.notification_actions import renew
+
+        enabled = self._is_notifications_enabled()
+        if self._renewal_enabled == enabled:
+            return
+        worker = ForegroundService()
+        name = "trebnic-reminders"
+        if enabled:
+            await worker.schedule_calendar(name, renew, hour=1, minute=15, timezone="UTC")
+        else:
+            await worker.cancel_calendar(name)
+        self._renewal_enabled = enabled
+
+    async def _run_reschedule_now(self) -> bool:
         async with db.generation_lock:
+            self._last_reschedule_at = None
             self._reschedule_dirty = False
             await self._prepare_task_actions()
             from services.notification_actions import schedule_lock
-            async with schedule_lock() if self._action_server else nullcontext():
-                await self._schedule_all_digests()
-            self._last_reschedule_at = datetime.now()
+            android = os.getenv("FLET_PLATFORM") == "android"
+            async with schedule_lock() if android or self._action_server else nullcontext():
+                ok = await self._schedule_all_digests() is not False
+            try:
+                await self._sync_renewal()
+            except (ImportError, OSError, RuntimeError, ValueError) as error:
+                logger.warning("Cannot update daily reminder job: %s", error)
+                ok = False
+            if ok:
+                self._last_reschedule_at = datetime.now()
+            return ok
 
     async def _reschedule_worker(self, initial_delay: float, reason: str) -> None:
         try:
             if initial_delay > 0:
                 await asyncio.sleep(initial_delay)
 
+            failures = 0
             while self._running and self._reschedule_dirty:
-                logger.info(f"[NOTIF] Rebuilding notification schedule: {reason}")
-                await self._run_reschedule_now()
-                if self._running and self._reschedule_dirty:
+                try:
+                    ok = await self._run_reschedule_now()
+                except (DatabaseError, OSError, RuntimeError) as error:
+                    logger.error("Alarm rebuild failed (%s): %s", reason, error)
+                    ok = False
+                if not ok and self._running:
+                    if failures >= 3:
+                        break
+                    self._reschedule_dirty = True
+                    await asyncio.sleep(5 * 2**failures)
+                    failures += 1
+                elif self._running and self._reschedule_dirty:
+                    failures = 0
                     await asyncio.sleep(self._reschedule_debounce_seconds)
         except asyncio.CancelledError:
             logger.info("[NOTIF] Notification reschedule worker cancelled")
@@ -464,7 +514,7 @@ class NotificationService:
         if content is None:
             return
         trigger = await self._review_slot(datetime.now(), state, skip_missed=True)
-        await self._schedule_extension_notification(
+        await self._plan_alarm(
             notification_id=UNASSIGNED_REVIEW_NOTIFICATION_ID, scheduled_time=trigger,
             task_id=None, **content,
         )
@@ -509,7 +559,7 @@ class NotificationService:
             channel_description=t("reading_suggestions"), group_key="trebnic_reading", visibility="private",
         )
         if schedule:
-            if await self._schedule_extension_notification(scheduled_time=delivery, **content):
+            if await self._plan_alarm(scheduled_time=delivery, **content):
                 await db.set_setting("reading_suggestion_at", trigger.isoformat())
         else:
             await db.set_setting("reading_suggestion_at", self._review_after(now, 7).isoformat())
@@ -587,12 +637,9 @@ class NotificationService:
                 )
             await db.set_setting(key, target.isoformat())
 
-    async def _cancel_inactivity_reminders(self) -> None:
-        if self._backend != NotificationBackend.FLET_EXTENSION:
-            return
-        for nid in await db.get_setting("inactivity_alarm_ids", []):
-            await self._cancel_extension_notification(nid)
-        await db.set_setting("inactivity_alarm_ids", [])
+    async def _record_ids(self, key, ids):
+        previous = await db.get_setting(key, [])
+        await db.set_setting(key, list(dict.fromkeys([*ids, *previous])))
 
     async def _schedule_inactivity_reminders(self, state: Any) -> None:
         now = datetime.now()
@@ -605,9 +652,9 @@ class NotificationService:
             for task in await self._inactivity_tasks(target):
                 planned.append((task, target, delivery))
         ids = [INACTIVITY_NOTIFICATION_ID + i for i in range(len(planned))]
-        await db.set_setting("inactivity_alarm_ids", ids)
+        await self._record_ids("inactivity_alarm_ids", ids)
         for nid, (task, target, delivery) in zip(ids, planned):
-            await self._schedule_extension_notification(
+            await self._plan_alarm(
                 notification_id=nid, scheduled_time=delivery,
                 **self._inactivity_content(task, target, delivery.date()),
             )
@@ -670,13 +717,6 @@ class NotificationService:
         body = t("unlock_to_see_details") if self._is_app_locked() else "\n".join(task.title for task, _ in group)
         return t("undated_reminder_title"), body
 
-    async def _cancel_custom_reminders(self) -> None:
-        if self._backend != NotificationBackend.FLET_EXTENSION:
-            return
-        for nid in await db.get_setting("custom_reminder_alarm_ids", []):
-            await self._cancel_extension_notification(nid)
-        await db.set_setting("custom_reminder_alarm_ids", [])
-
     async def _schedule_custom_reminders(self, state=None) -> None:
         now = datetime.now()
         planned = []
@@ -691,12 +731,12 @@ class NotificationService:
         planned = [(2000000 + group[0][0].id * 64 + (group[0][1].date() - now.date()).days, group)
                    for group in grouped]
         # Save IDs before scheduling so an interrupted rebuild can be cancelled.
-        await db.set_setting("custom_reminder_alarm_ids", [item[0] for item in planned])
+        await self._record_ids("custom_reminder_alarm_ids", [item[0] for item in planned])
         for nid, group in planned:
             task, trigger = group[0]
             target = trigger.date()
             title, body = self._custom_reminder_text(group, target)
-            await self._schedule_extension_notification(nid, title, body, trigger, task.id,
+            await self._plan_alarm(nid, title, body, trigger, task.id,
                 actions=None if not task.due_date or self._is_app_locked() else self._task_nudge_actions(),
                 payload=self._task_nudge_payload(task, target),
                 visibility="private", category="reminder", schedule_mode="exact_allow_while_idle")
@@ -952,74 +992,62 @@ class NotificationService:
 
     # ── Digest scheduling (Android + reschedule after settings change) ──
 
-    async def _cancel_all_digest_alarms(self) -> None:
-        """Cancel every digest alarm across the rolling horizon.
-
-        Called before every reschedule and whenever notifications are disabled,
-        so the device never holds an alarm whose schedule no longer reflects
-        user intent. Sweeps the full ID grid (base + offset*stride) without
-        needing to track which slots were actually filled.
-        """
+    async def _schedule_all_digests(self) -> bool:
         if self._backend != NotificationBackend.FLET_EXTENSION:
-            return
-        for base_nid in (DIGEST_NOTIFICATION_ID, PREVIEW_NOTIFICATION_ID, OVERDUE_NOTIFICATION_ID):
-            for offset in range(NOTIFICATION_HORIZON_DAYS):
-                await self._cancel_extension_notification(base_nid + offset * NOTIFICATION_HORIZON_STRIDE)
+            return True
+        if self._get_state and self._get_state() is None:
+            return False
+        if (self._flet_notifications is not None and db.data_generation
+                and await db.get_setting(ALARM_GENERATION_SETTING) != db.data_generation):
+            try:
+                await self._flet_notifications.cancel_all()
+            except (NotificationError, OSError) as error:
+                logger.warning("Dataset cleanup failed: %s", error)
+                return False
+            await db.set_setting(ALARM_GENERATION_SETTING, db.data_generation)
+        self._scheduled_ids = set()
+        self._failed_ids.clear()
+        try:
+            if self._is_notifications_enabled():
+                await self._schedule_android_digests(self._get_state())
+            return await self._prune_alarms() and not self._failed_ids
+        finally:
+            self._scheduled_ids = None
 
-    async def _cancel_all_task_nudge_alarms(self) -> None:
-        """Cancel every task nudge child and summary notification across the horizon."""
-        if self._backend != NotificationBackend.FLET_EXTENSION:
-            return
-        for offset in range(NOTIFICATION_HORIZON_DAYS):
-            day_base = TASK_NUDGE_NOTIFICATION_ID + offset * NOTIFICATION_HORIZON_STRIDE
-            for slot in range(TASK_NUDGE_MAX_PER_DAY):
-                await self._cancel_extension_notification(day_base + slot)
-            await self._cancel_extension_notification(
-                TASK_NUDGE_SUMMARY_NOTIFICATION_ID + offset * NOTIFICATION_HORIZON_STRIDE
-            )
+    async def _present_alarm_ids(self) -> set[int]:
+        native = self._flet_notifications
+        pending = await native.get_pending_notifications()
+        active = await native.get_active_notifications()
+        ids = set()
+        for items in (pending, active):
+            if not isinstance(items, list):
+                raise NotificationError("Invalid notification inventory")
+            for item in items:
+                if not isinstance(item, dict) or type(item.get("id")) is not int:
+                    raise NotificationError("Invalid notification ID")
+                ids.add(item["id"])
+        return ids
 
-    async def _schedule_all_digests(self) -> None:
-        """Clear legacy/current alarms; rebuild only when enabled."""
-        if self._backend == NotificationBackend.FLET_EXTENSION:
-            if (self._flet_notifications is not None and db.data_generation
-                    and await db.get_setting(ALARM_GENERATION_SETTING) != db.data_generation):
-                try:
-                    await self._flet_notifications.cancel_all()
-                except NotificationError as e:
-                    logger.warning("Could not clear previous notifications: %s", e)
-                else:
-                    await db.set_setting(ALARM_GENERATION_SETTING, db.data_generation)
-            for base_nid in _LEGACY_TASK_NUDGE_IDS:
-                for offset in range(NOTIFICATION_HORIZON_DAYS):
-                    await self._cancel_extension_notification(base_nid + offset * NOTIFICATION_HORIZON_STRIDE)
-        await self._cancel_all_digest_alarms()
-        await self._cancel_all_task_nudge_alarms()
-        await self._cancel_custom_reminders()
-        await self._cancel_inactivity_reminders()
-        if self._backend == NotificationBackend.FLET_EXTENSION:
-            await self._cancel_extension_notification(UNASSIGNED_REVIEW_NOTIFICATION_ID)
-            await self._cancel_extension_notification(READING_NOTIFICATION_ID)
-
-        if not self._is_notifications_enabled():
-            return
-
-        state = self._get_state() if self._get_state else None
-        if state is None:
-            return
-
-        if self._backend == NotificationBackend.FLET_EXTENSION:
-            await self._schedule_android_digests(state)
-        # Desktop uses the polling loop, no explicit scheduling needed
+    async def _prune_alarms(self) -> bool:
+        try:
+            present = await self._present_alarm_ids()
+        except (NotificationError, OSError) as error:
+            logger.warning("Alarm inventory failed: %s", error)
+            return False
+        tracked = {key: await db.get_setting(key, []) for key in _ALARM_KEYS}
+        managed = _FIXED_ALARM_IDS.union(*tracked.values())
+        keep = self._scheduled_ids or set()
+        for nid in sorted(present.intersection(managed) - keep - self._failed_ids):
+            if not await self._cancel_extension_notification(nid):
+                self._failed_ids.add(nid)
+        for key, ids in tracked.items():
+            remaining = [nid for nid in ids if nid in keep or nid in self._failed_ids]
+            if remaining != ids:
+                await db.set_setting(key, remaining)
+        return True
 
     async def _schedule_android_digests(self, state: Any) -> None:
-        """Schedule a rolling 7-day horizon of one-shot AlarmManager alarms per digest.
-
-        The extension has no on-fire callback, so the body and style are baked in
-        at schedule time. Instead of one daily-repeat alarm whose payload goes
-        stale immediately, we schedule one one-shot per day with content built
-        for *that* trigger date. Mutation events refill the horizon; users who
-        leave the app closed past 7 days simply stop getting reminders.
-        """
+        """Refresh seven days of dated alarms on edits and daily Android work."""
         digest_actions = [{"id": "open_tasks", "title": t("notif_action_open")}]
 
         async def schedule_horizon(
@@ -1035,7 +1063,7 @@ class NotificationService:
                     continue
                 title, body, style = built
                 nid = base_nid + offset * NOTIFICATION_HORIZON_STRIDE
-                await self._schedule_extension_notification(
+                await self._plan_alarm(
                     nid, title, body, trigger, None,
                     actions=digest_actions,
                     style=style,
@@ -1074,7 +1102,7 @@ class NotificationService:
 
             if self._is_app_locked():
                 title, body, style = self._task_nudge_summary(candidates)
-                await self._schedule_extension_notification(
+                await self._plan_alarm(
                     TASK_NUDGE_SUMMARY_NOTIFICATION_ID + offset * NOTIFICATION_HORIZON_STRIDE,
                     title,
                     body,
@@ -1097,7 +1125,7 @@ class NotificationService:
 
             for slot, task in enumerate(candidates[:TASK_NUDGE_MAX_PER_DAY]):
                 title, body = self._task_nudge_text(task, target)
-                await self._schedule_extension_notification(
+                await self._plan_alarm(
                     day_base + slot,
                     title,
                     body,
@@ -1116,7 +1144,7 @@ class NotificationService:
 
             if has_summary:
                 title, body, style = self._task_nudge_summary(candidates)
-                await self._schedule_extension_notification(
+                await self._plan_alarm(
                     TASK_NUDGE_SUMMARY_NOTIFICATION_ID + offset * NOTIFICATION_HORIZON_STRIDE,
                     title,
                     body,
@@ -1317,6 +1345,17 @@ class NotificationService:
             logger.error(f"[NOTIF] show_notification failed: {e}")
             return False
 
+    async def _plan_alarm(self, *args, **kwargs) -> bool:
+        notification_id = args[0] if args else kwargs["notification_id"]
+        try:
+            ok = await self._schedule_extension_notification(*args, **kwargs)
+        except OSError as error:
+            logger.error("Alarm transport failed for %s: %s", notification_id, error)
+            ok = False
+        if self._scheduled_ids is not None:
+            (self._scheduled_ids if ok else self._failed_ids).add(notification_id)
+        return ok
+
     async def _schedule_extension_notification(
         self,
         notification_id: int,
@@ -1388,13 +1427,15 @@ class NotificationService:
                     logger.exception("[NOTIF] Reminder fallback also failed")
             return False
 
-    async def _cancel_extension_notification(self, notification_id: int) -> None:
+    async def _cancel_extension_notification(self, notification_id: int) -> bool:
         if self._flet_notifications is None:
-            return
+            return False
         try:
             await self._flet_notifications.cancel(notification_id)
-        except NotificationError as e:
-            logger.error(f"Failed to cancel notification {notification_id}: {e}")
+            return True
+        except (NotificationError, OSError) as error:
+            logger.error("Alarm cancellation failed for %s: %s", notification_id, error)
+            return False
 
     async def _deliver_plyer_notification(self, title: str, body: str) -> bool:
         if not PLYER_AVAILABLE:

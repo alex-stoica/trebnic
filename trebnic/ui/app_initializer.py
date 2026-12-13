@@ -18,6 +18,7 @@ from services.daily_notes_service import DailyNoteService
 from models.entities import AppState
 from ui.navigation import NavigationManager, NavigationHandler
 from ui.helpers import SnackService
+from ui.voice_input import VoiceInput
 from ui.components import ProjectSidebarItem, TimerWidget
 from ui.dialogs import TaskDialogs, ProjectDialogs
 from ui.pages import (
@@ -58,6 +59,7 @@ class AppComponents:
         self.settings_service: Optional[SettingsService] = None
         self.daily_notes_service: Optional[DailyNoteService] = None
         self.snack: Optional[SnackService] = None
+        self.voice_input: Optional[VoiceInput] = None
         self.timer_svc: Optional[TimerService] = None
         self.nav_manager: Optional[NavigationManager] = None
         self.nav_handler: Optional[NavigationHandler] = None
@@ -230,8 +232,10 @@ class AppInitializer:
             on_open_notes=self.components.notes_view.open_editor,
         )
 
+        self.components.voice_input = VoiceInput(snack)
         self.components.note_editor_view = NoteEditorView(
             self.page, state, self.components.daily_notes_service, snack, nav_manager.navigate_to,
+            voice=self.components.voice_input,
         )
 
         self.components.time_entries_view = TimeEntriesView(
@@ -282,6 +286,7 @@ class AppInitializer:
         self.components.claude_service = ClaudeService(trebnic_api)
         self.components.chat_view = ChatView(
             self.page, state, self.components.claude_service, snack, nav_manager.navigate_to,
+            voice=self.components.voice_input,
         )
     
     async def _init_timer_controller(self) -> None:
@@ -336,4 +341,3 @@ class AppInitializer:
             refresh_ui=self.components.tasks_view.refresh,
             refresh_ui_async=self.components.tasks_view._refresh_async,
         )
-

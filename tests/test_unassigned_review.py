@@ -114,9 +114,7 @@ async def test_locked_content_hides_titles_and_disabled_schedules_nothing(servic
 
 async def test_empty_review_cancels_existing_alarm(services, review, monkeypatch):
     review._backend = NotificationBackend.FLET_EXTENSION
-    for method in ("_cancel_all_digest_alarms", "_cancel_all_task_nudge_alarms",
-                   "_cancel_custom_reminders", "_cancel_inactivity_reminders"):
-        monkeypatch.setattr(review, method, AsyncMock())
+    monkeypatch.setattr(review, "_present_alarm_ids", AsyncMock(return_value={UNASSIGNED_REVIEW_NOTIFICATION_ID}))
     monkeypatch.setattr(review, "_schedule_android_digests", review._schedule_unassigned_review)
     await review._schedule_all_digests()
     review._cancel_extension_notification.assert_any_await(UNASSIGNED_REVIEW_NOTIFICATION_ID)

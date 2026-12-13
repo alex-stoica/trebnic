@@ -127,6 +127,8 @@ class TrebnicApp:
             await self.chatgpt_bridge.resume()
         elif e.state in (ft.AppLifecycleState.INACTIVE, ft.AppLifecycleState.HIDE,
                          ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.DETACH):
+            if e.state != ft.AppLifecycleState.INACTIVE and (voice := getattr(self, 'voice_input', None)):
+                await voice.cancel()
             await self.note_editor_view.flush_draft()
 
     async def _cleanup(self) -> None:
@@ -401,6 +403,8 @@ class TrebnicApp:
                 self.state.selected_nav = NavItem.NOTES
                 self.nav_manager.update_nav()
                 return
+        if voice := getattr(self, 'voice_input', None):
+            await voice.cancel()
         if self.state.current_page != PageType.NOTE_EDITOR:
             self.state.editing_note_date = None
 

@@ -25,7 +25,7 @@ async def test_restore_cancels_local_alarms_and_ignores_old_taps(services, monke
     old.reminder_time = "12:30"
     await services.task.persist_task(old)
     svc = NotificationService()
-    native = AsyncMock(return_value="ok")
+    native = AsyncMock(side_effect=lambda **kw: "[]" if kw["method_name"].startswith("get_") else "ok")
     monkeypatch.setattr(FletAndroidNotifications, "_invoke_method", native)
     monkeypatch.setattr(app, "notification_service", svc)
     svc.inject_dependencies(SimpleNamespace(platform=PagePlatform.ANDROID), Mock(), lambda: services.state)
@@ -66,8 +66,9 @@ async def test_restore_cancels_local_alarms_and_ignores_old_taps(services, monke
     await svc.reschedule_digests()
     methods = [call.kwargs["method_name"] for call in native.call_args_list]
     assert methods.count("cancel_all") == 1
-    cancelled = {call.kwargs["arguments"]["id"] for call in native.call_args_list if call.kwargs["method_name"] == "cancel"}
-    assert {alarm["id"], 9999999} <= cancelled and not cancelled.intersection({8888888, 7777777})
+    assert "cancel" not in methods
+    assert await db.get_setting("custom_reminder_alarm_ids") == []
+    assert await db.get_setting("inactivity_alarm_ids") == []
     native.reset_mock()
     await svc.reschedule_digests()
     assert all(call.kwargs["method_name"] != "cancel_all" for call in native.call_args_list)

@@ -84,3 +84,43 @@ async def services() -> ServiceContainer:
     await db.close()
     event_bus.clear()
     registry.clear()
+
+
+@pytest.fixture
+def connect_voice(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from flet_stt import FletStt
+
+    monkeypatch.setattr(FletStt, "page", SimpleNamespace(web=False))
+
+    def connect(view):
+        service = view.voice.service
+        session = None
+
+        async def invoke(method_name, arguments=None):
+            nonlocal session
+            if method_name == "initialize":
+                return "true"
+            if method_name == "listen":
+                session = arguments["session_id"]
+            return "ok"
+
+        def emit(text, final=False):
+            def event(**data):
+                return SimpleNamespace(control=service, data=json.dumps(dict(id=session, **data)))
+
+            service.on_session(event(name="result", text=text, transcript=text, final=final))
+            if final:
+                done = event(name="status", status="done")
+                service.on_session(done)
+                service.on_status(done)
+
+        service._invoke_method = AsyncMock(side_effect=invoke)
+        service.stop = AsyncMock(wraps=service.stop)
+        service.cancel = AsyncMock(wraps=service.cancel)
+        service.dictate = AsyncMock(wraps=service.dictate)
+        view.emit = Mock(side_effect=emit)
+
+    return connect

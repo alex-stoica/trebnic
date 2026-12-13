@@ -1,5 +1,4 @@
 import asyncio
-import json
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from functools import partial
@@ -145,18 +144,13 @@ async def test_history_retry_and_newer_insert_keep_paging_stable(app, monkeypatc
 
 
 @pytest.fixture
-def voice_editor(app, monkeypatch):
+def voice_editor(app, monkeypatch, connect_voice):
     editor = app.note_editor_view
-    editor._stt = AsyncMock()
-    monkeypatch.setattr("ui.pages.note_editor_view.STT_AVAILABLE", True)
+    connect_voice(editor)
     monkeypatch.setattr("ui.pages.note_editor_view.load_api_key", AsyncMock(return_value="test"))
     monkeypatch.setattr(ft.TextField, "update", lambda self: None)
     monkeypatch.setattr(ft.IconButton, "update", lambda self: None)
     return editor
-
-
-def transcript(text, final=False):
-    return SimpleNamespace(data=json.dumps({"text": text, "final": final}))
 
 
 async def test_note_dictation_preserves_instruction_across_sessions(app, voice_editor, monkeypatch):
@@ -166,14 +160,14 @@ async def test_note_dictation_preserves_instruction_across_sessions(app, voice_e
     await open_note(app, day)
     editor._refine_field.value = "Păstrează ideea\n"
     await editor._on_mic_tap()
-    editor._on_stt_result(transcript("și"))
-    editor._on_stt_result(transcript("și scurtează"))
+    editor.emit("și")
+    editor.emit("și scurtează")
     await editor._on_mic_tap()
-    editor._stt.stop.assert_awaited_once()
-    editor._on_stt_status(SimpleNamespace(data='{"status":"notListening"}'))
-    editor._on_stt_result(transcript("și scurtează fraza", final=True))
+    editor.voice.service.stop.assert_awaited_once()
+    editor.voice.service.on_status(SimpleNamespace(data='{"status":"notListening"}'))
+    editor.emit("și scurtează fraza", final=True)
     await editor._on_mic_tap()
-    editor._on_stt_result(transcript(".", final=True))
+    editor.emit(".", final=True)
     expected = "Păstrează ideea\nși scurtează fraza."
     assert editor._refine_field.value == expected
 
@@ -181,7 +175,7 @@ async def test_note_dictation_preserves_instruction_across_sessions(app, voice_e
     monkeypatch.setattr("ui.pages.note_editor_view.refine_note", refine)
     await editor._refine_async()
     refine.assert_awaited_once_with("Original", expected)
-    editor._on_stt_result(transcript("întârziat", final=True))
+    editor.emit("întârziat", final=True)
     assert editor._refine_field.value == ""
     assert (await app.notes.get_note(day)).content == "Reformulare"
 
@@ -191,14 +185,14 @@ async def test_late_dictation_preserves_manual_edit_and_next_note(app, voice_edi
     await open_note(app, date.today())
     editor._refine_field.value = "Scris"
     await editor._on_mic_tap()
-    editor._on_stt_result(transcript("dictat"))
+    editor.emit("dictat")
     editor._refine_field.value = "Corectat manual"
-    editor._on_stt_result(transcript("revizuit", final=True))
+    editor.emit("revizuit", final=True)
     assert editor._refine_field.value == "Corectat manual"
     await editor._on_mic_tap()
     await open_note(app, date.today() - timedelta(days=1))
     editor._refine_field.value = "Altă notiță"
-    editor._on_stt_result(transcript("din sesiunea anterioară", final=True))
+    editor.emit("din sesiunea anterioară", final=True)
     assert editor._refine_field.value == "Altă notiță"
 
 
@@ -216,17 +210,37 @@ async def test_refine_preserves_instruction_typed_while_waiting(app, voice_edito
     await open_note(app, date.today())
     editor._refine_field.value = "Adaugă"
     await editor._on_mic_tap()
-    editor._on_stt_result(transcript("detalii"))
+    editor.emit("detalii")
     monkeypatch.setattr("ui.pages.note_editor_view.refine_note", refine)
     sending = asyncio.create_task(editor._refine_async())
     try:
         await asyncio.wait_for(ready.wait(), 2)
         editor._refine_field.value = "Următoarea instrucțiune"
-        editor._on_stt_result(transcript("rezultat întârziat", final=True))
+        editor.emit("rezultat întârziat", final=True)
     finally:
         finish.set()
         await sending
     assert editor._refine_field.value == "Următoarea instrucțiune"
+
+
+async def test_refine_preserves_changes_during_mic_cancellation(app, voice_editor, monkeypatch):
+    editor = voice_editor
+    await app.notes.save_note(date.today(), "Original")
+    await open_note(app, date.today())
+    await editor._on_mic_tap()
+    editor.emit("Prima instrucțiune")
+    cancel = editor.voice.service.cancel
+
+    async def cancel_and_type():
+        await cancel()
+        editor._refine_field.value = "Text nou"
+
+    editor.voice.service.cancel = cancel_and_type
+    refine = AsyncMock(return_value="Modificat")
+    monkeypatch.setattr("ui.pages.note_editor_view.refine_note", refine)
+    await editor._refine_async()
+    refine.assert_awaited_once_with("Original", "Prima instrucțiune")
+    assert editor._refine_field.value == "Text nou"
 
 
 async def test_deleting_edited_past_note_preserves_today(app):

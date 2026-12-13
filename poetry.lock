@@ -537,14 +537,14 @@ flet = ">=1.1.2,<2.0.0"
 
 [[package]]
 name = "flet-android-notifications"
-version = "0.13.0"
+version = "0.13.1"
 description = "Native local notifications for Flet apps (Android)"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_android_notifications-0.13.0-py3-none-any.whl", hash = "sha256:f1def24d162a84d8eb1018ce1b5496d0cef64d32500508e7cd339dbb9571be03"},
-    {file = "flet_android_notifications-0.13.0.tar.gz", hash = "sha256:910468297a5cc81303a25866ea4ae308a2877ec3c23fd51522d9f578e873986f"},
+    {file = "flet_android_notifications-0.13.1-py3-none-any.whl", hash = "sha256:c7d6596b050aac47c936aaad02fb22361a7c970e5f091a6862cc455fe50938ba"},
+    {file = "flet_android_notifications-0.13.1.tar.gz", hash = "sha256:cd1fc786606c126ce4052a08568512b4aec18cafe3de401ab877d8e0c9a05aa0"},
 ]
 
 [package.dependencies]
@@ -650,14 +650,14 @@ flet = "1.1.2"
 
 [[package]]
 name = "flet-stt"
-version = "0.2.0"
+version = "0.3.0"
 description = "Speech-to-text for Flet apps via OS-native recognition (Android/iOS)"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_stt-0.2.0-py3-none-any.whl", hash = "sha256:a98402e3c7ccfe4d08f5cb7498a55ca5be9ace9a76adbe1c7e8904a26ef0e108"},
-    {file = "flet_stt-0.2.0.tar.gz", hash = "sha256:b554214a766336ca049a6a7997796a7953c3f3fa0bbb6e6fa8b3e918b45806c9"},
+    {file = "flet_stt-0.3.0-py3-none-any.whl", hash = "sha256:ab49a1f24546b03bec5e62da6b3db2cc9b85f75d10b2b83efbb04a04add9833f"},
+    {file = "flet_stt-0.3.0.tar.gz", hash = "sha256:c9abd8138dbd262069379f7c27c83d7a545fdcf63f3955470d1f5c092332d1e1"},
 ]
 
 [package.dependencies]
@@ -1741,4 +1741,4 @@ dev = ["flet-cli", "pytest", "pytest-asyncio"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14"
-content-hash = "15341c2e782268240aed91832aadfb9553c54684d159fb9f26884e3d0b7b7ea1"
+content-hash = "25d0ffb9c76c2e49cec6253d7ac43f9d15c43832fd6d80d25dc694a57329b0e7"
