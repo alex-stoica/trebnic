@@ -163,3 +163,41 @@ async def test_legacy_migration_requires_verified_write(relay, tmp_path):
     await bridge.resume()
     assert bridge.status == "bridge_storage_error"
     assert path.exists() and not bridge.running
+
+
+@pytest.mark.parametrize("raw", [True, False])
+async def test_poll_survives_temporary_storage_failure(relay, monkeypatch, raw):
+    import sqlite3
+    from database import DatabaseError
+
+    bridge = new_bridge()
+    bridge.url = "https://relay.example"
+    bridge.token = "fixture"
+    cmd = {"name": "get_tasks", "id": "retry"}
+    error = sqlite3.OperationalError("locked") if raw else DatabaseError("busy")
+    bridge.commands.execute = AsyncMock(side_effect=[error, {"status": "applied"}])
+    sent = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def tick(_):
+        await real_sleep(0)
+
+    async def post(url, **kwargs):
+        if kwargs["json"]["action"] == "result":
+            assert kwargs["json"]["result"] == {"status": "applied"}
+            sent.set()
+            await asyncio.Event().wait()
+        return Mock(json=lambda: {"commands": [cmd]})
+
+    client = Mock()
+    client.__aenter__ = AsyncMock(return_value=SimpleNamespace(post=post))
+    client.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client)
+    monkeypatch.setattr(asyncio, "sleep", tick)
+    task = asyncio.create_task(bridge.listen())
+    try:
+        await asyncio.wait_for(sent.wait(), 2)
+        assert not task.done() and bridge.commands.execute.await_count == 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

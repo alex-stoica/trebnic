@@ -12,7 +12,7 @@ from typing import Optional, Any, AsyncIterator
 import database as _pkg
 from project_colors import reconcile_colors
 from config import DEFAULT_ESTIMATED_SECONDS, RecurrenceFrequency
-from database.helpers import CHAT_API_KEY_SETTING, DATA_GENERATION_SETTING, DatabaseError, _encrypt_field, require_write_key
+from database.helpers import CHAT_API_KEY_SETTING, DATA_GENERATION_SETTING, DatabaseError, _decrypt_field, _encrypt_field, require_write_key
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ class DatabaseCore:
                     cls._instance._init_lock: Optional[asyncio.Lock] = None
                     cls._instance._conn: Optional[aiosqlite.Connection] = None
                     cls._instance._conn_lock: Optional[asyncio.Lock] = None
+                    cls._instance._command_owner = None
         return cls._instance
 
     async def _ensure_connection(self) -> aiosqlite.Connection:
@@ -64,6 +65,9 @@ class DatabaseCore:
     @asynccontextmanager
     async def _get_connection(self) -> AsyncIterator[aiosqlite.Connection]:
         """Get a database connection with serialized access."""
+        if self._command_owner is asyncio.current_task():
+            yield self._conn
+            return
         lock = await self._get_lock()
         async with lock:
             conn = await self._ensure_connection()
@@ -71,9 +75,14 @@ class DatabaseCore:
 
     @asynccontextmanager
     async def _transaction(self, *, replace_data: bool = False) -> AsyncIterator[aiosqlite.Connection]:
+        if self._command_owner is asyncio.current_task():
+            if replace_data:
+                raise RuntimeError("Cannot replace data during a command")
+            yield self._conn
+            return
         async with self._get_connection() as conn:
-            await conn.execute("BEGIN IMMEDIATE")
             try:
+                await conn.execute("BEGIN IMMEDIATE")
                 yield conn
                 if replace_data:
                     generation = self.data_generation + 1
@@ -186,6 +195,11 @@ class DatabaseCore:
     async def _migrate_schema(self, conn: aiosqlite.Connection) -> None:
         """Handle schema migrations for existing databases."""
         try:
+            if not any(row[1] == "receipt_at" for row in await conn.execute_fetchall("PRAGMA table_info(settings)")):
+                await conn.execute("ALTER TABLE settings ADD COLUMN receipt_at INTEGER")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts ON settings(receipt_at) "
+                               "WHERE key GLOB 'remote_command:*'")
+            await self._prune_receipts(conn)
             projects = [dict(row) for row in await conn.execute_fetchall("SELECT id,color FROM projects ORDER BY rowid")]
             original = {p["id"]: p["color"] for p in projects}
             reconcile_colors(projects)
@@ -446,18 +460,40 @@ class DatabaseCore:
             logger.warning(f"Error getting setting {key}: {e}")
             return default
 
-    async def reserve_remote_command(self, key: str, pending: str) -> str | None:
+    @staticmethod
+    async def _prune_receipts(conn):
+        # The relay expires queued commands after one day and retains results for seven.
+        await conn.execute("UPDATE settings SET receipt_at=strftime('%s','now') "
+                           "WHERE key GLOB 'remote_command:*' AND receipt_at IS NULL")
+        await conn.execute("DELETE FROM settings WHERE key GLOB 'remote_command:*' "
+                           "AND receipt_at < strftime('%s','now','-7 days')")
+
+    async def remote_receipt(self, key: str) -> dict | None:
+        async with self._get_connection() as conn:
+            rows = await conn.execute_fetchall("SELECT value FROM settings WHERE key=?", (key,))
+            if not rows:
+                return None
+            try:
+                raw = json.loads(rows[0][0])
+                if isinstance(raw, str):
+                    receipt = json.loads(_decrypt_field(raw, f"settings.value:{key}"))
+                    if isinstance(receipt, dict) and receipt.get("status") in ("applied", "failed", "uncertain"):
+                        return receipt
+            except (TypeError, ValueError):
+                pass
+            return {"status": "uncertain", "error": "Check the task before retrying."}
+
+    @asynccontextmanager
+    async def command_transaction(self):
+        # Child tasks must wait for commit.
         async with self._transaction() as conn:
             await require_write_key(conn)
-            rows = await conn.execute_fetchall("SELECT value FROM settings WHERE key=?", (key,))
-            if rows:
-                receipt = json.loads(rows[0][0])
-                if not isinstance(receipt, str) or not receipt:
-                    raise DatabaseError("Invalid command receipt")
-                return receipt
-            value = _encrypt_field(pending, f"settings.value:{key}")
-            await conn.execute("INSERT INTO settings (key,value) VALUES (?,?)", (key, json.dumps(value)))
-            return None
+            self._command_owner = asyncio.current_task()
+            try:
+                yield
+                await self._prune_receipts(conn)
+            finally:
+                self._command_owner = None
 
     async def set_setting(self, key: str, value: Any, *, encrypt: bool = False) -> None:
         try:

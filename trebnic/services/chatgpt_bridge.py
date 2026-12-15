@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import ssl
 from urllib.parse import urlparse
 
@@ -13,6 +14,7 @@ from flet_android_background import BackgroundTask
 from flet_secure_storage import SecureStorage
 
 from config import FONT_SIZE_3XL, FONT_SIZE_BASE
+from database import DatabaseError
 from i18n import t
 from services.remote_commands import RemoteCommands
 
@@ -220,7 +222,7 @@ class ChatGPTBridge:
                                                       json={"action": "result", "id": command["id"], "result": result})
                             reply.raise_for_status()
                         self.status = "bridge_connected"
-                    except (httpx.HTTPError, ValueError, KeyError):
+                    except (httpx.HTTPError, DatabaseError, sqlite3.Error, ValueError, KeyError, TypeError):
                         self.status = "bridge_retrying"
                     await asyncio.sleep(3)
         finally:

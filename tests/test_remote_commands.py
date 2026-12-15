@@ -219,3 +219,111 @@ async def test_project_queries_reject_invalid_filters(services, args):
     handler = RemoteCommands(TrebnicAPI(services), lambda: False)
     result = await handler.execute({"id": "bad-project", "name": "get_project_tasks", "arguments": args})
     assert result["status"] == "failed"
+
+
+async def test_remote_reads_stay_out_of_settings(services):
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    for i in range(12):
+        result = await handler.execute({"id": str(i), "name": "get_tasks"})
+        assert result["status"] == "applied"
+    async with db._get_connection() as conn:
+        assert not await conn.execute_fetchall("SELECT key FROM settings WHERE key GLOB 'remote_command:*'")
+
+
+async def test_receipt_expiry_preserves_legacy_replays_and_settings(services):
+    await db.set_setting("remote_command:old", '{"status":"applied"}')
+    await db.set_setting("remote_command:legacy", '{"status":"uncertain"}')
+    await db.set_setting("keep", True)
+    async with db._transaction() as conn:
+        await conn.execute("UPDATE settings SET receipt_at=1 WHERE key IN ('remote_command:old','keep')")
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    command = {"id": "new", "name": "add_task", "arguments": {"title": "New"}}
+    created = await handler.execute(command)
+    assert await handler.execute(command) == created
+    assert (await handler.execute(dict(command, id="legacy")))["status"] == "uncertain"
+    assert await db.get_setting("remote_command:old") is None
+    assert await db.get_setting("keep") is True
+    async with db._get_connection() as conn:
+        rows = await conn.execute_fetchall("SELECT receipt_at FROM settings WHERE key GLOB 'remote_command:*'")
+        assert len(rows) == 2 and all(r[0] > 1 for r in rows)
+
+
+async def test_remote_assignment_and_fractional_minutes(services):
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    project = await handler.api.create_project("Work")
+    result = await handler.execute({"id": "create", "name": "add_task",
+                                     "arguments": {"title": "Ticket", "project_id": project.id}})
+    assert result["project_id"] == project.id
+    item = {"task_id": result["task_id"]}
+    for index, project_id in enumerate((None, project.id)):
+        changed = await handler.execute({"id": f"move{index}", "name": "assign_project",
+                                         "arguments": {**item, "project_id": project_id}})
+        assert changed["status"] == "applied"
+        assert (await db.load_task_by_id(item["task_id"]))["project_id"] == project_id
+    logged = await handler.execute({"id": "half", "name": "log_time",
+                                    "arguments": {**item, "duration": 0.5, "unit": "minutes"}})
+    assert logged["total_spent_minutes"] == logged["logged_minutes"] == 0.5
+    entries = await handler.dispatch("get_time_entries", item)
+    entry, = entries["entries"]
+    assert entry["duration_seconds"] == entries["total_seconds"] == 30
+    assert entry["duration_minutes"] == entries["total_minutes"] == 0.5
+    stats = await handler.dispatch("get_stats", {})
+    assert stats["overall"]["total_time_tracked_minutes"] == 0.5
+
+
+@pytest.mark.parametrize("name", ["add_task", "log_time", "complete_task", "delete_task", "add_task_note", "create_project"])
+async def test_receipt_failure_rolls_back_before_redelivery(services, name):
+    from database import DatabaseError
+    from events import event_bus, AppEvent
+
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    task = await handler.api.add_task("Keep")
+    args = {"add_task": {"title": "New"}, "create_project": {"name": "Work"},
+            "log_time": {"task_id": task.id, "duration_minutes": 1},
+            "complete_task": {"task_id": task.id, "duration_minutes": 1},
+            "add_task_note": {"task_id": task.id, "note": "Unique"}}
+    command = {"id": "atomic", "name": name, "arguments": args.get(name, {"task_id": task.id})}
+    before = len(services.state.projects)
+    changes = []
+    for event in (AppEvent.TASK_CREATED, AppEvent.TASK_COMPLETED, AppEvent.TASK_DELETED, AppEvent.REFRESH_UI):
+        event_bus.subscribe(event, changes.append)
+    async with db._get_connection() as conn:
+        await conn.execute("""CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON settings
+            WHEN NEW.key='remote_command:atomic' BEGIN SELECT RAISE(ABORT,'storage busy'); END""")
+    with pytest.raises(DatabaseError):
+        await handler.execute(command)
+    assert not changes and await db.remote_receipt("remote_command:atomic") is None
+    assert services.state.tasks == [task] and not services.state.done_tasks
+    assert not task.notes and not task.spent_seconds and len(services.state.projects) == before
+    row, = await db.load_tasks()
+    assert row["id"] == task.id and not row["is_done"] and not row["notes"]
+    assert not await db.load_time_entries()
+    async with db._get_connection() as conn:
+        await conn.execute("DROP TRIGGER fail_receipt")
+    result = await handler.execute(command)
+    assert result["status"] == "applied"
+    assert await RemoteCommands(handler.api, lambda: False).execute(command) == result
+    assert len(await db.load_time_entries()) == int(name in ("log_time", "complete_task"))
+    assert len(await db.load_tasks()) == 1 + (name == "add_task") - (name == "delete_task")
+
+
+async def test_cancelled_receipt_isolated_from_other_tasks(services, monkeypatch):
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    entered = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(db, "set_setting", stalled)
+    command = {"id": "cancel", "name": "add_task", "arguments": {"title": "Pending"}}
+    writer = asyncio.create_task(handler.execute(command))
+    await asyncio.wait_for(entered.wait(), 2)
+    reader = asyncio.create_task(db.load_tasks())
+    await asyncio.sleep(0)
+    assert not reader.done()
+    writer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await writer
+    assert not await asyncio.wait_for(reader, 2)
+    assert not services.state.tasks and not await db.remote_receipt("remote_command:cancel")

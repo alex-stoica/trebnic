@@ -19,7 +19,8 @@ def command(name, description, properties=None, required=()):
 
 
 TASK = integer(1)
-PROJECT = {"type": ["string", "null"], "minLength": 1}
+PROJECT = {"type": ["string", "null"], "minLength": 1,
+           "description": "Use the ID from get_projects, or null for no project."}
 DATE = {"type": ["string", "null"], "format": "date"}
 TITLE = string(minLength=1, maxLength=500)
 ESTIMATE = integer(1, 10080)
@@ -31,7 +32,7 @@ REPEAT = {"frequency": string(enum=["days", "weeks", "months"]), "interval": int
           "weekdays": {"type": "array", "items": integer(0, 6), "uniqueItems": True, "maxItems": 7},
           "from_completion": {"type": "boolean"}, "until": DATE}
 TOOLS = [
-    command("add_task", "Create a task with its project, estimate and optional repeat rule in one call. "
+    command("add_task", "Create a task with project_id, estimate and optional recurrence. "
             "due_date sets the first occurrence. Weekly weekdays (Monday=0) govern subsequent occurrences. Until is inclusive.",
             {"title": TITLE, "estimated_minutes": ESTIMATE, "due_date": DATE, "project_id": PROJECT, **REPEAT}, ["title"]),
     command("complete_task", "Complete a task, optionally recording work at a specified time.",

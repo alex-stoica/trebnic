@@ -61,7 +61,8 @@ def _time_entry_summary(entry: Any) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "id": entry.id,
         "start_time": entry.start_time.isoformat(),
-        "duration_minutes": entry.duration_seconds // 60,
+        "duration_seconds": entry.duration_seconds,
+        "duration_minutes": entry.duration_seconds / 60,
     }
     if entry.end_time:
         result["end_time"] = entry.end_time.isoformat()
@@ -73,19 +74,19 @@ def _time_entry_summary(entry: Any) -> Dict[str, Any]:
 class AssistantCommands:
     def __init__(self, api):
         self._api = api
-        self._lock = asyncio.Lock()
+        self.lock = asyncio.Lock()
 
     async def run(self, name, args, state):
-        validate_arguments(name, args)
-        async with self._lock:
-            return await self._dispatch(name, args, state)
+        async with self.lock:
+            return await self.dispatch(name, args, state)
 
-    async def _dispatch(
+    async def dispatch(
         self,
         name: str,
         args: Dict[str, Any],
         state: AppState,
     ) -> tuple[dict, Optional[dict]]:
+        validate_arguments(name, args)
         project_id = args.get("project_id")
         if project_id is not None and not state.get_project_by_id(project_id):
             raise ValueError("Project not found")
@@ -285,12 +286,13 @@ class AssistantCommands:
             task = await _resolve_task(state, args["task_id"])
             entries = await self._api.get_time_entries(args["task_id"])
             summaries = [_time_entry_summary(e) for e in entries]
-            total_minutes = sum(e.duration_seconds for e in entries) // 60
+            total_seconds = sum(e.duration_seconds for e in entries)
             return {
                 "task": task.title,
                 "entries": summaries,
                 "count": len(summaries),
-                "total_minutes": total_minutes,
+                "total_seconds": total_seconds,
+                "total_minutes": total_seconds / 60,
             }, None
 
         if name == "log_time":
@@ -311,7 +313,7 @@ class AssistantCommands:
                     "task": task.title,
                     "entry_id": entry.id, "logged_minutes": dur / 60,
                     "logged_seconds": dur, "spent_minutes": task.spent_seconds / 60,
-                    "total_spent_minutes": task.spent_seconds // 60,
+                    "total_spent_minutes": task.spent_seconds / 60,
                 },
                 {
                     "action_key": "time_logged_chat",
@@ -367,7 +369,7 @@ class AssistantCommands:
                 "overall": {
                     "tasks_completed": overall.total_tasks_completed,
                     "tasks_pending": overall.total_tasks_pending,
-                    "total_time_tracked_minutes": overall.total_time_tracked_seconds // 60,
+                    "total_time_tracked_minutes": overall.total_time_tracked_seconds / 60,
                     "avg_estimation_accuracy_percent": round(overall.avg_estimation_accuracy, 1),
                     "longest_streak_days": streak,
                     "outcomes": asdict(overall.outcomes),
@@ -375,7 +377,7 @@ class AssistantCommands:
                 "daily": [
                     {
                         "date": ds.date.isoformat(),
-                        "tracked_minutes": ds.tracked_seconds // 60,
+                        "tracked_minutes": ds.tracked_seconds / 60,
                         "tasks_completed": ds.tasks_completed,
                     }
                     for ds in daily
@@ -383,7 +385,7 @@ class AssistantCommands:
                 "by_project": [
                     {
                         "project": ps.project_name,
-                        "tracked_minutes": ps.tracked_seconds // 60,
+                        "tracked_minutes": ps.tracked_seconds / 60,
                         "completed": ps.tasks_completed,
                         "pending": ps.tasks_pending,
                     }

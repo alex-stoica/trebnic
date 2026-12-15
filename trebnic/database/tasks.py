@@ -211,10 +211,9 @@ class TasksMixin:
 
     async def delete_task(self, task_id: int) -> None:
         try:
-            async with self._get_connection() as conn:
+            async with self._transaction() as conn:
                 await conn.execute("DELETE FROM time_entries WHERE task_id=?", (task_id,))
                 await conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
-                await conn.commit()
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error deleting task {task_id}: {e}")
             raise DatabaseError(f"Failed to delete task: {e}") from e

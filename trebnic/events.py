@@ -4,6 +4,8 @@ import threading
 import uuid
 import logging
 import inspect
+import asyncio
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +133,7 @@ class EventBus:
             with cls._instance_lock:
                 if cls._instance is None:
                     cls._instance = super().__new__(cls)
+                    cls._instance._deferred = {}
                     cls._instance._listeners: Dict[AppEvent, Dict[str, Callable[[Any], None]]] = {}
         return cls._instance
 
@@ -180,8 +183,27 @@ class EventBus:
             if inspect.isawaitable(result):
                 await result
 
+    @contextmanager
+    def defer(self):
+        task = asyncio.current_task()
+        events = self._deferred[task] = []
+        try:
+            yield
+        finally:
+            del self._deferred[task]
+        for event, data in events:
+            self.emit(event, data)
+
     def emit(self, event: AppEvent, data: Any = None) -> None:
-        """Emit an event to all subscribers."""
+        """Notify subscribers."""
+        if self._deferred:
+            try:
+                pending = self._deferred.get(asyncio.current_task())
+            except RuntimeError:
+                pending = None
+            if pending is not None:
+                pending.append((event, data))
+                return
         if event in self._listeners:
             # Copy to avoid modification during iteration
             callbacks = list(self._listeners[event].values())
