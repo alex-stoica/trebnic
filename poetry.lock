@@ -537,14 +537,14 @@ flet = ">=1.1.2,<2.0.0"
 
 [[package]]
 name = "flet-android-notifications"
-version = "0.13.1"
+version = "0.13.2"
 description = "Native local notifications for Flet apps (Android)"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_android_notifications-0.13.1-py3-none-any.whl", hash = "sha256:c7d6596b050aac47c936aaad02fb22361a7c970e5f091a6862cc455fe50938ba"},
-    {file = "flet_android_notifications-0.13.1.tar.gz", hash = "sha256:cd1fc786606c126ce4052a08568512b4aec18cafe3de401ab877d8e0c9a05aa0"},
+    {file = "flet_android_notifications-0.13.2-py3-none-any.whl", hash = "sha256:247537654eef44c1c00c8b8f6208a61db9797c4f38429662f38bc7124fd1828f"},
+    {file = "flet_android_notifications-0.13.2.tar.gz", hash = "sha256:2a23d75ad72a77bea378ce9f152eb1783ba807037934c83d0e235bfbee1ea485"},
 ]
 
 [package.dependencies]
@@ -1741,4 +1741,4 @@ dev = ["flet-cli", "pytest", "pytest-asyncio"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14"
-content-hash = "25d0ffb9c76c2e49cec6253d7ac43f9d15c43832fd6d80d25dc694a57329b0e7"
+content-hash = "ea950c8890c13069cce057b9263defe62d848a8c590ab78a25e19b1268123f55"

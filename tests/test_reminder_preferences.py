@@ -73,3 +73,21 @@ async def test_sleep_hours_survive_restart_and_backup(services, monkeypatch):
     await api.import_data(snapshot)
     assert (state.quiet_hours_enabled, state.quiet_hours_start, state.quiet_hours_end) == (
         True, time(23, 15), time(8, 45))
+
+
+async def test_failed_alarm_cleanup_warns_without_undoing_disable(services, monkeypatch):
+    state = services.state
+    state.notifications_enabled = True
+    page, snack = Mock(services=[]), Mock()
+    panel = ProfilePage(page, state, services.task, services.settings, snack, Mock())._build_preferences_section()
+    switch = next(row.controls[-1].content for row in panel.content.controls if isinstance(row, ft.Row)
+                  and isinstance(row.controls[-1], ft.Container)
+                  and isinstance(row.controls[-1].content, ft.Switch)
+                  and row.controls[-1].content.tooltip == t("notifications_enabled"))
+    monkeypatch.setattr(notification_service, "reschedule_digests", AsyncMock(return_value=False))
+    switch.value = False
+    switch.on_change(Mock(control=switch))
+    await page.run_task.call_args.args[0]()
+    assert state.notifications_enabled is False
+    assert await db.get_setting("notifications_enabled") is False
+    assert snack.show.call_args.args[0] == t("notification_retry")

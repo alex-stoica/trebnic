@@ -626,6 +626,7 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "ro": "Notificările nu sunt disponibile pe acest dispozitiv",
     },
     "test_notification_sent": {"en": "Notification sent", "ro": "Notificare trimisă"},
+    "notification_retry": {"en": "Settings saved. Retrying notification update.", "ro": "Setări salvate. Reîncerc actualizarea notificărilor."},
     "test_notification_failed": {"en": "Notification delivery failed", "ro": "Trimiterea notificării a eșuat"},
     "notification_permission_denied": {"en": "Notification permission denied", "ro": "Accesul la notificări a fost refuzat."},
     "notification_permission_granted": {"en": "Notifications enabled", "ro": "Notificări activate"},

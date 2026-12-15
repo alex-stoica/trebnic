@@ -1,9 +1,11 @@
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from database import db
+from database import DatabaseError, db
+from events import AppEvent, event_bus
+from models.entities import Task
 from services.notification_service import NotificationBackend, NotificationError, NotificationService
 
 
@@ -139,3 +141,136 @@ async def test_daily_job_renews_when_app_closed(monkeypatch):
     monkeypatch.setattr(actions.db, "close", AsyncMock())
     await actions.renew(None)
     rebuild.assert_awaited_once_with({"renew": True})
+
+
+@pytest.mark.parametrize(("setting", "protected"), [
+    ("daily_digest_enabled", [9000]),
+    ("evening_preview_enabled", [9001]),
+    ("overdue_nudge_enabled", [9002]),
+    ("task_nudges_enabled", [20000, 20001, 20002, 20099]),
+])
+async def test_failed_read_preserves_only_affected_slots(alarms, monkeypatch, setting, protected):
+    state = alarms._get_state()
+    state.daily_digest_enabled = state.evening_preview_enabled = False
+    state.overdue_nudge_enabled = state.task_nudges_enabled = False
+    setattr(state, setting, True)
+    native = alarms._flet_notifications
+    native.get_pending_notifications.return_value = [{"id": nid} for nid in [*protected, 10099]]
+    native.schedule_notification.return_value = "ok"
+    original = db.load_tasks_filtered
+    attempts = 0
+
+    async def fail_once(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise DatabaseError("busy")
+        return await original(**kwargs)
+
+    monkeypatch.setattr(db, "load_tasks_filtered", fail_once)
+    assert not await alarms._run_reschedule_now()
+    assert alarms._last_reschedule_at is None
+    assert alarms._failed_ids == set(protected)
+    native.cancel.assert_awaited_once_with(10099)
+    assert await alarms._run_reschedule_now()
+    assert alarms._last_reschedule_at is not None
+    assert not alarms._failed_ids
+
+
+async def test_incomplete_custom_plan_defers_cleanup(alarms):
+    alarms._custom_reminder_tasks = AsyncMock(side_effect=DatabaseError("busy"))
+    alarms._flet_notifications.get_pending_notifications.return_value = [{"id": 2001234}]
+    await db.set_setting("custom_reminder_alarm_ids", [2001234])
+    assert not await alarms._run_reschedule_now()
+    alarms._flet_notifications.cancel.assert_not_awaited()
+    assert await db.get_setting("custom_reminder_alarm_ids") == [2001234]
+
+
+@pytest.mark.parametrize("failure", [NotificationError("cancel"), TimeoutError()])
+async def test_disable_retries_failed_cancellation_immediately(alarms, failure, monkeypatch):
+    alarms._get_state().notifications_enabled = False
+    native = alarms._flet_notifications
+    native.get_pending_notifications.return_value = [{"id": 9000}]
+    native.cancel.side_effect = [failure, "ok"]
+    jobs = []
+    alarms._schedule_async = jobs.append
+    sleep = AsyncMock()
+    monkeypatch.setattr("services.notification_service.asyncio.sleep", sleep)
+    assert not await alarms.reschedule_digests()
+    retry, = jobs
+    await retry()
+    assert native.cancel.await_count == 2
+    sleep.assert_not_awaited()
+    assert alarms._last_reschedule_at is not None
+    assert not alarms._failed_ids
+
+
+@pytest.mark.parametrize("during", ["last_attempt", "last_delay"])
+async def test_edit_gets_fresh_retry_budget(alarms, monkeypatch, during):
+    queued = []
+    alarms._schedule_async = queued.append
+    delays = []
+    calls = 0
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        if during == "last_delay" and seconds == 20:
+            alarms.request_reschedule("edit")
+
+    async def run():
+        nonlocal calls
+        calls += 1
+        if during == "last_attempt" and calls == 4:
+            alarms.request_reschedule("edit")
+        return calls == 6
+
+    monkeypatch.setattr("services.notification_service.asyncio.sleep", sleep)
+    alarms._run_reschedule_now = run
+    alarms.request_reschedule("first", urgent=True)
+    job, = queued
+    await job()
+    assert calls == 6
+    assert delays == ([5, 10, 20, 2, 5] if during == "last_attempt" else [5, 10, 20, 5, 10])
+    assert not alarms._reschedule_dirty and not alarms._reschedule_worker_active
+    assert len(queued) == 1
+
+
+async def test_custom_ids_never_overlap_inactivity(alarms, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 15, 7)
+
+    monkeypatch.setattr("services.notification_service.datetime", Clock)
+    today = Clock.now().date()
+    state = alarms._get_state()
+    state.daily_digest_time = time(8)
+    tasks = [
+        Task(title=str(i), id=i, due_date=today, reminder_time="12:30",
+             project_id=None, estimated_seconds=600, spent_seconds=0)
+        for i in [15624, 15625, 15625 + 2**25, 2**63 - 1]
+    ]
+    alarms._custom_reminder_tasks = AsyncMock(return_value=tasks)
+    alarms._inactivity_tasks = AsyncMock(side_effect=lambda day: tasks[:1] if day == today else [])
+    alarms._schedule_extension_notification = AsyncMock(return_value=True)
+    await alarms._schedule_custom_reminders(state)
+    await alarms._schedule_inactivity_reminders(state)
+    ids = await db.get_setting("custom_reminder_alarm_ids")
+    assert len(set(ids)) == 4 and 2999936 in ids
+    assert all(-(2**31) <= nid < 3000000 for nid in ids)
+    assert await db.get_setting("inactivity_alarm_ids") == [3000000]
+    await alarms._schedule_custom_reminders(state)
+    assert await db.get_setting("custom_reminder_alarm_ids") == ids
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+async def test_fired_event_requires_success(alarms, delivered, monkeypatch):
+    monkeypatch.setattr(alarms, "_is_in_quiet_hours", lambda: False)
+    alarms._deliver_immediate = AsyncMock(return_value=delivered)
+    with patch.object(event_bus, "emit") as emit:
+        await alarms.show_immediate("Title", "Body", task_id=5)
+        if delivered:
+            emit.assert_called_once_with(AppEvent.NOTIFICATION_FIRED,
+                                         {"task_id": 5, "ntype": "immediate", "payload": None})
+        else:
+            emit.assert_not_called()

@@ -385,12 +385,16 @@ class ProfilePage:
 
         notification_sub_controls = ft.Column(spacing=SPACING_SM)
 
+        async def _save_notification_setting(key, value):
+            await db.set_setting(key, value)
+            if await notification_service.reschedule_digests() is False:
+                self.snack.show(t("notification_retry"), COLORS["danger"])
+
         def _persist(db_key: str, value: object) -> None:
             async def _do() -> None:
                 try:
-                    await db.set_setting(db_key, value)
-                    await notification_service.reschedule_digests()
-                except DatabaseError as ex:
+                    await _save_notification_setting(db_key, value)
+                except (DatabaseError, OSError, RuntimeError) as ex:
                     self.snack.show(f"{t('failed')}: {ex}", COLORS["danger"])
             self.page.run_task(_do)
 
@@ -408,8 +412,7 @@ class ProfilePage:
                 notification_sub_controls.visible = e.control.value
                 try:
                     try:
-                        await db.set_setting("notifications_enabled", e.control.value)
-                        await notification_service.reschedule_digests()
+                        await _save_notification_setting("notifications_enabled", e.control.value)
                     except (DatabaseError, TypeError, ValueError, OSError, RuntimeError) as ex:
                         # Don't let a failed reschedule revert the user's UI choice —
                         # visibility + DB write must stick even if the alarm scheduling

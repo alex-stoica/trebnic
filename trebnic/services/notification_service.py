@@ -351,21 +351,24 @@ class NotificationService:
                 await asyncio.sleep(initial_delay)
 
             failures = 0
-            while self._running and self._reschedule_dirty:
+            while self._running and (self._reschedule_dirty or failures):
+                if self._reschedule_dirty:
+                    self._reschedule_dirty = False
+                    failures = 0
                 try:
                     ok = await self._run_reschedule_now()
                 except (DatabaseError, OSError, RuntimeError) as error:
                     logger.error("Alarm rebuild failed (%s): %s", reason, error)
                     ok = False
-                if not ok and self._running:
-                    if failures >= 3:
-                        break
-                    self._reschedule_dirty = True
+                if not self._running:
+                    break
+                if self._reschedule_dirty:
+                    await asyncio.sleep(self._reschedule_debounce_seconds)
+                elif not ok and failures < 3:
                     await asyncio.sleep(5 * 2**failures)
                     failures += 1
-                elif self._running and self._reschedule_dirty:
-                    failures = 0
-                    await asyncio.sleep(self._reschedule_debounce_seconds)
+                else:
+                    break
         except asyncio.CancelledError:
             logger.info("[NOTIF] Notification reschedule worker cancelled")
         except (DatabaseError, OSError, RuntimeError) as e:
@@ -728,8 +731,18 @@ class NotificationService:
                 if delivery > now:
                     planned.append((task, delivery))
         grouped = self._group_custom_reminders(planned)
-        planned = [(2000000 + group[0][0].id * 64 + (group[0][1].date() - now.date()).days, group)
-                   for group in grouped]
+        planned = []
+        used = set()
+        for group in grouped:
+            task, delivery = group[0]
+            slot = task.id * 64 + (delivery.date() - now.date()).days
+            nid = 2000000 + slot
+            if nid >= INACTIVITY_NOTIFICATION_ID or nid in used:
+                nid = -1 - (slot % 2**31)
+                while nid in used:
+                    nid = -1 if nid == -(2**31) else nid - 1
+            used.add(nid)
+            planned.append((nid, group))
         # Save IDs before scheduling so an interrupted rebuild can be cancelled.
         await self._record_ids("custom_reminder_alarm_ids", [item[0] for item in planned])
         for nid, group in planned:
@@ -794,12 +807,14 @@ class NotificationService:
     # query goes straight to the DB rather than ``state.tasks`` because the UI
     # mutation paths persist to SQLite without refreshing AppState in lockstep.
 
-    async def _build_morning_digest(self, target_date: Optional[date] = None) -> Optional[tuple]:
+    async def _build_morning_digest(self, target_date: Optional[date] = None, *, raise_on_error=False) -> Optional[tuple]:
         """Build morning digest: tasks due on target_date. Returns (title, body, style)."""
         target = target_date if target_date is not None else date.today()
         try:
             rows = await db.load_tasks_filtered(is_done=False, due_date_eq=target)
         except DatabaseError:
+            if raise_on_error:
+                raise
             return None
         if not rows:
             return "Trebnic", t("no_tasks_today_reminder"), None
@@ -810,7 +825,7 @@ class NotificationService:
         style = self._build_inbox_style(due_tasks)
         return title, body, style
 
-    async def _build_evening_preview(self, target_date: Optional[date] = None, *, state=None) -> Optional[tuple]:
+    async def _build_evening_preview(self, target_date: Optional[date] = None, *, state=None, raise_on_error=False) -> Optional[tuple]:
         """Preview the upcoming day's tasks."""
         target = target_date if target_date is not None else date.today()
         due_day = target + timedelta(days=1)
@@ -821,6 +836,8 @@ class NotificationService:
         try:
             rows = await db.load_tasks_filtered(is_done=False, due_date_eq=due_day)
         except DatabaseError:
+            if raise_on_error:
+                raise
             return None
         if not rows:
             return None
@@ -867,11 +884,13 @@ class NotificationService:
             summary_text = t("and_n_more").replace("{count}", str(len(tasks) - max_lines))
         return InboxStyle(lines=lines, summary_text=summary_text)
 
-    async def _load_task_nudge_candidates(self, target_date: date, limit: Optional[int] = None) -> List[Task]:
+    async def _load_task_nudge_candidates(self, target_date: date, limit: Optional[int] = None, *, raise_on_error=False) -> List[Task]:
         """Load pending dated tasks that should receive actionable nudges."""
         try:
             rows = await db.load_tasks_filtered(is_done=False, due_date_lte=target_date)
         except DatabaseError:
+            if raise_on_error:
+                raise
             return []
 
         tasks = [Task.from_dict(r) for r in rows if r.get("due_date") is not None and not r.get("reminder_time")]
@@ -1011,6 +1030,9 @@ class NotificationService:
             if self._is_notifications_enabled():
                 await self._schedule_android_digests(self._get_state())
             return await self._prune_alarms() and not self._failed_ids
+        except DatabaseError as error:
+            logger.warning("Alarm plan incomplete: %s", error)
+            return False
         finally:
             self._scheduled_ids = None
 
@@ -1058,11 +1080,16 @@ class NotificationService:
             first_trigger = self._next_trigger_time(target_time, state)
             for offset in range(NOTIFICATION_HORIZON_DAYS):
                 trigger = first_trigger + timedelta(days=offset)
-                built = await builder(target_date=trigger.date())
+                nid = base_nid + offset * NOTIFICATION_HORIZON_STRIDE
+                try:
+                    built = await builder(target_date=trigger.date(), raise_on_error=True)
+                except DatabaseError as error:
+                    logger.warning("Cannot read digest %s: %s", nid, error)
+                    self._failed_ids.add(nid)
+                    continue
                 if built is None:
                     continue
                 title, body, style = built
-                nid = base_nid + offset * NOTIFICATION_HORIZON_STRIDE
                 await self._plan_alarm(
                     nid, title, body, trigger, None,
                     actions=digest_actions,
@@ -1096,7 +1123,14 @@ class NotificationService:
         for offset in range(NOTIFICATION_HORIZON_DAYS):
             trigger = first_trigger + timedelta(days=offset)
             target = trigger.date()
-            candidates = await self._load_task_nudge_candidates(target)
+            day_base = TASK_NUDGE_NOTIFICATION_ID + offset * NOTIFICATION_HORIZON_STRIDE
+            try:
+                candidates = await self._load_task_nudge_candidates(target, raise_on_error=True)
+            except DatabaseError as error:
+                logger.warning("Cannot read task reminders for %s: %s", target, error)
+                self._failed_ids.update(range(day_base, day_base + TASK_NUDGE_MAX_PER_DAY))
+                self._failed_ids.add(TASK_NUDGE_SUMMARY_NOTIFICATION_ID + offset * NOTIFICATION_HORIZON_STRIDE)
+                continue
             if not candidates:
                 continue
 
@@ -1121,7 +1155,6 @@ class NotificationService:
 
             has_summary = len(candidates) > TASK_NUDGE_MAX_PER_DAY
             group_alert_behavior = "summary" if has_summary else "all"
-            day_base = TASK_NUDGE_NOTIFICATION_ID + offset * NOTIFICATION_HORIZON_STRIDE
 
             for slot, task in enumerate(candidates[:TASK_NUDGE_MAX_PER_DAY]):
                 title, body = self._task_nudge_text(task, target)
@@ -1171,9 +1204,16 @@ class NotificationService:
             candidate += timedelta(days=1)
         return candidate
 
-    async def reschedule_digests(self) -> None:
-        """Public method to reschedule digests after settings change."""
-        await self._run_reschedule_now()
+    async def reschedule_digests(self) -> bool:
+        """Reschedule digests after settings changes."""
+        try:
+            ok = await self._run_reschedule_now()
+        except (DatabaseError, OSError, RuntimeError):
+            self.request_reschedule("settings_retry", urgent=True)
+            raise
+        if not ok:
+            self.request_reschedule("settings_retry", urgent=True)
+        return ok
 
     async def send_overdue_digest_now(self) -> OverdueDigestResult:
         """Report whether there were overdue tasks and the backend accepted their digest."""
@@ -1215,7 +1255,8 @@ class NotificationService:
         if self._is_in_quiet_hours():
             logger.info("Skipping immediate notification - in quiet hours")
             return
-        await self._deliver_immediate(title, body, task_id, actions=actions, payload=payload)
+        if not await self._deliver_immediate(title, body, task_id, actions=actions, payload=payload):
+            return
         event_bus.emit(AppEvent.NOTIFICATION_FIRED, {
             "task_id": task_id,
             "ntype": "immediate",
