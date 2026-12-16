@@ -387,7 +387,10 @@ class NotificationService:
                 await asyncio.sleep(SCHEDULER_INTERVAL_SECONDS)
                 if self._stop_event.is_set() or not self._running:
                     break
-                await self._check_and_fire_digests()
+                try:
+                    await self._check_and_fire_digests()
+                except (DatabaseError, OSError, RuntimeError) as error:
+                    logger.warning("Desktop reminder check failed: %s", error)
         except asyncio.CancelledError:
             logger.info("Notification scheduler loop cancelled")
         except (DatabaseError, OSError, RuntimeError) as e:
@@ -531,8 +534,8 @@ class NotificationService:
         trigger = await self._review_slot(now, state, skip_missed=False)
         if now < trigger:
             return
-        await db.set_setting("unassigned_review_at", self._review_after(now, 14).isoformat())
-        await self._deliver_immediate(notification_id=UNASSIGNED_REVIEW_NOTIFICATION_ID, **content)
+        if await self._deliver_immediate(notification_id=UNASSIGNED_REVIEW_NOTIFICATION_ID, **content):
+            await db.set_setting("unassigned_review_at", self._review_after(now, 14).isoformat())
 
     async def _reading_reminder(self, state, now: datetime, *, schedule: bool) -> None:
         if not state.notifications_enabled or not state.reading_suggestions_enabled:
@@ -564,9 +567,8 @@ class NotificationService:
         if schedule:
             if await self._plan_alarm(scheduled_time=delivery, **content):
                 await db.set_setting("reading_suggestion_at", trigger.isoformat())
-        else:
+        elif await self._deliver_immediate(**content):
             await db.set_setting("reading_suggestion_at", self._review_after(now, 7).isoformat())
-            await self._deliver_immediate(**content)
 
     async def change_reading_suggestions(self, state, action_id: str, token: str | None = None) -> None:
         from database.helpers import claim_notification
@@ -633,12 +635,16 @@ class NotificationService:
         ):
             if delivery > now or await db.get_setting(key, "") == target.isoformat():
                 continue
+            complete = True
             for task in await self._inactivity_tasks(target):
-                await self._deliver_immediate(
+                if not await self._deliver_once(
+                    f"inactivity:{task.id}", target,
                     **self._inactivity_content(task, target, delivery.date()),
                     notification_id=INACTIVITY_NOTIFICATION_ID + task.id,
-                )
-            await db.set_setting(key, target.isoformat())
+                ):
+                    complete = False
+            if complete:
+                await db.set_setting(key, target.isoformat())
 
     async def _record_ids(self, key, ids):
         previous = await db.get_setting(key, [])
@@ -700,9 +706,12 @@ class NotificationService:
         for group in self._group_custom_reminders(ready):
             task = group[0][0]
             title, body = self._custom_reminder_text(group, now.date())
-            await self._deliver_immediate(title, body, task_id=task.id,
+            if not await self._deliver_immediate(
+                title, body, task_id=task.id,
                 actions=None if not task.due_date or self._is_app_locked() else self._task_nudge_actions(),
-                payload=self._task_nudge_payload(task, now.date()))
+                payload=self._task_nudge_payload(task, now.date()),
+            ):
+                continue
             for member, _ in group:
                 await db.set_setting(f"last_custom_reminder_{member.id}", now.date().isoformat())
 
@@ -771,7 +780,7 @@ class NotificationService:
         if last_fired == today_str:
             return
 
-        result = await builder(target_date=now.date())
+        result = await builder(target_date=now.date(), raise_on_error=True)
         if result is None:
             # No tasks to report — mark as fired so we don't check again today
             await db.set_setting(setting_key, today_str)
@@ -779,8 +788,8 @@ class NotificationService:
 
         title, body, style = result
         digest_actions = [{"id": "open_tasks", "title": t("notif_action_open")}]
-        await self._deliver_immediate(title, body, actions=digest_actions, style=style)
-        await db.set_setting(setting_key, today_str)
+        if await self._deliver_immediate(title, body, actions=digest_actions, style=style):
+            await db.set_setting(setting_key, today_str)
 
     async def _fire_task_nudges_if_due(self, scheduled_time: time, today_str: str, now: datetime) -> None:
         """Desktop: fire actionable task nudges once per day when due."""
@@ -793,13 +802,9 @@ class NotificationService:
             return
 
         target = now.date()
-        candidates = await self._load_task_nudge_candidates(target)
-        if not candidates:
+        candidates = await self._load_task_nudge_candidates(target, raise_on_error=True)
+        if not candidates or await self._deliver_task_nudges_now(candidates, target):
             await db.set_setting(setting_key, today_str)
-            return
-
-        await self._deliver_task_nudges_now(candidates, target)
-        await db.set_setting(setting_key, today_str)
 
     # ── Digest builders ───────────────────────────────────────────────
     # Each builder accepts an optional ``target_date`` so the caller can prebuild
@@ -955,11 +960,23 @@ class NotificationService:
         style = self._build_inbox_style(candidates)
         return title, body, style
 
-    async def _deliver_task_nudges_now(self, candidates: List[Task], target_date: date) -> None:
-        """Deliver today's task nudges immediately for desktop or manual firing."""
+    async def _deliver_once(self, slot, target, *args, **kwargs):
+        key = "desktop_deliveries_" + str(target.toordinal() % 2)
+        day = target.isoformat()
+        ledger = await db.get_setting(key, {})
+        sent = ledger.get(day, [])
+        if slot in sent:
+            return True
+        if not await self._deliver_immediate(*args, **kwargs):
+            return False
+        await db.set_setting(key, {day: [*sent, slot]})
+        return True
+
+    async def _deliver_task_nudges_now(self, candidates: List[Task], target_date: date) -> bool:
+        """Return whether every nudge succeeded."""
         if self._is_app_locked():
             title, body, style = self._task_nudge_summary(candidates)
-            await self._deliver_immediate(
+            return await self._deliver_once("nudge:locked", target_date,
                 title,
                 body,
                 payload={"kind": "task_nudge_summary", "target_date": target_date.isoformat()},
@@ -972,12 +989,12 @@ class NotificationService:
                 visibility="private",
                 category="reminder",
             )
-            return
 
+        complete = True
         shown = candidates[:TASK_NUDGE_MAX_PER_DAY]
         for slot, task in enumerate(shown):
             title, body = self._task_nudge_text(task, target_date)
-            await self._deliver_immediate(
+            if not await self._deliver_once(f"nudge:{task.id}", target_date,
                 title,
                 body,
                 task_id=task.id,
@@ -989,11 +1006,12 @@ class NotificationService:
                 group_key="trebnic_task_nudges",
                 visibility="private",
                 category="reminder",
-            )
+            ):
+                complete = False
 
         if len(candidates) > TASK_NUDGE_MAX_PER_DAY:
             title, body, style = self._task_nudge_summary(candidates)
-            await self._deliver_immediate(
+            if not await self._deliver_once("nudge:summary", target_date,
                 title,
                 body,
                 payload={"kind": "task_nudge_summary", "target_date": target_date.isoformat()},
@@ -1007,7 +1025,9 @@ class NotificationService:
                 group_alert_behavior="summary",
                 visibility="private",
                 category="reminder",
-            )
+            ):
+                complete = False
+        return complete
 
     # ── Digest scheduling (Android + reschedule after settings change) ──
 

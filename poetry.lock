@@ -522,14 +522,14 @@ web = ["flet-web (==1.1.2)", "flet-web (==1.1.2)"]
 
 [[package]]
 name = "flet-android-background"
-version = "0.1.0"
+version = "0.1.1"
 description = "Headless Python jobs with WorkManager and foreground tasks for Flet Android"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_android_background-0.1.0-py3-none-any.whl", hash = "sha256:9770fc68386286caea4e9f28259e6725820ca3e70d627744b166988f403f079d"},
-    {file = "flet_android_background-0.1.0.tar.gz", hash = "sha256:fa96f37df5b2d293757dc57a5dd590da18419a75c77d82f8a86a1ec902c86f05"},
+    {file = "flet_android_background-0.1.1-py3-none-any.whl", hash = "sha256:95515d4620d7b68421c6b0f9c06572d53a09ecff54e7972b61be0f4f623c25cc"},
+    {file = "flet_android_background-0.1.1.tar.gz", hash = "sha256:dea79335c475fcfad082b5faed4ca49147739c8a04ebb5b81fe8aa0b8a5a9666"},
 ]
 
 [package.dependencies]
@@ -537,14 +537,14 @@ flet = ">=1.1.2,<2.0.0"
 
 [[package]]
 name = "flet-android-notifications"
-version = "0.13.2"
+version = "0.14.0"
 description = "Native local notifications for Flet apps (Android)"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_android_notifications-0.13.2-py3-none-any.whl", hash = "sha256:247537654eef44c1c00c8b8f6208a61db9797c4f38429662f38bc7124fd1828f"},
-    {file = "flet_android_notifications-0.13.2.tar.gz", hash = "sha256:2a23d75ad72a77bea378ce9f152eb1783ba807037934c83d0e235bfbee1ea485"},
+    {file = "flet_android_notifications-0.14.0-py3-none-any.whl", hash = "sha256:f45a3cd75fe2701f0f43197320a5a38662dc533cb9e96b1a928b6da046ac0daf"},
+    {file = "flet_android_notifications-0.14.0.tar.gz", hash = "sha256:28a78f0b5c9012c5fea862f985343b421efd0ae6d20f304e8915b7c1f45b2a10"},
 ]
 
 [package.dependencies]
@@ -556,14 +556,14 @@ background = ["flet-android-background (>=0.1.0,<0.2)"]
 
 [[package]]
 name = "flet-circular-slider"
-version = "0.8.1"
+version = "0.8.3"
 description = "Circular/radial slider control for Flet, wrapping sleek_circular_slider Flutter package"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_circular_slider-0.8.1-py3-none-any.whl", hash = "sha256:eda077bad944448a20d54e656e97430b9ca0ad4cab4ccff70d65353dae2440d3"},
-    {file = "flet_circular_slider-0.8.1.tar.gz", hash = "sha256:1e7f98a70c1e4620fba506e99999490143b8ad1f9eb7dc6503187f878166b650"},
+    {file = "flet_circular_slider-0.8.3-py3-none-any.whl", hash = "sha256:4b4e8e04765bd284de9184c7875dcbdf4e8cc6c46c333ca447bb4f1a2f05d038"},
+    {file = "flet_circular_slider-0.8.3.tar.gz", hash = "sha256:423e1c2ca6f2f11e6845b57ea9383d9059388c9bd6a0da464818ebaf9f20264b"},
 ]
 
 [package.dependencies]
@@ -603,18 +603,13 @@ description = "Drag Flet controls within bounds, snap to a grid or dock to an ed
 optional = false
 python-versions = ">=3.13"
 groups = ["main"]
-files = []
-develop = false
+files = [
+    {file = "flet_movable-0.3.0-py3-none-any.whl", hash = "sha256:e4a8592e45ae437156019d39262c39e8c9890931d92e07c18373bfe454c1897e"},
+    {file = "flet_movable-0.3.0.tar.gz", hash = "sha256:02d54b34077343baaa57b56651596781c5af0ea51c3e7bb1f50ae5304913ac01"},
+]
 
 [package.dependencies]
 flet = ">=1.1.0,<1.2"
-
-[package.source]
-type = "git"
-url = "https://github.com/alex-stoica/flet-movable.git"
-reference = "aa2ffae576481c94a037e4dd7c3f32ab295e5c53"
-resolved_reference = "aa2ffae576481c94a037e4dd7c3f32ab295e5c53"
-subdirectory = "flet_movable"
 
 [[package]]
 name = "flet-platform-assets"
@@ -650,14 +645,14 @@ flet = "1.1.2"
 
 [[package]]
 name = "flet-stt"
-version = "0.3.0"
+version = "0.3.1"
 description = "Speech-to-text for Flet apps via OS-native recognition (Android/iOS)"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_stt-0.3.0-py3-none-any.whl", hash = "sha256:ab49a1f24546b03bec5e62da6b3db2cc9b85f75d10b2b83efbb04a04add9833f"},
-    {file = "flet_stt-0.3.0.tar.gz", hash = "sha256:c9abd8138dbd262069379f7c27c83d7a545fdcf63f3955470d1f5c092332d1e1"},
+    {file = "flet_stt-0.3.1-py3-none-any.whl", hash = "sha256:bc08b1997d315069ed513856b71f0b37b618b1e41a61d270b4919ee17088d953"},
+    {file = "flet_stt-0.3.1.tar.gz", hash = "sha256:1d5f5b072974d1bc1a47f66946083fbc45938dac59debcf696c16cc18f444c24"},
 ]
 
 [package.dependencies]
@@ -1741,4 +1736,4 @@ dev = ["flet-cli", "pytest", "pytest-asyncio"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14"
-content-hash = "ea950c8890c13069cce057b9263defe62d848a8c590ab78a25e19b1268123f55"
+content-hash = "f16ae4b74c91414328a7d4f9892d57eb3a972d0e46bdf2f9705ecb3e578cce96"

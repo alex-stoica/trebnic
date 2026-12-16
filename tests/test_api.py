@@ -633,8 +633,8 @@ class TestExportData:
         assert data["settings"]["language"] == "ro"
 
     async def test_export_excludes_sensitive_settings(self, api: TrebnicAPI):
-        await db.set_setting("encryption_key_hash", "secret123")
         await db.set_setting("resend_api_key", "re_xxx")
+        await db.set_setting("encryption_key_hash", "secret123")
         data = await api.export_data()
         assert "encryption_key_hash" not in data["settings"]
         assert "resend_api_key" not in data["settings"]
@@ -835,3 +835,14 @@ async def test_import_bundled_example(api):
     completed, = [task for task in data["tasks"] if task["is_done"]]
     entry, = data["time_entries"]
     assert entry["task_id"] == completed["id"] and completed["spent_seconds"] == 1500
+
+
+async def test_export_and_restore_over_ten_thousand_notes(api):
+    async with db._transaction() as conn:
+        await conn.executemany("INSERT INTO daily_notes(date,content,updated_at) VALUES(?,?,?)",
+                               ((date.fromordinal(720000+i).isoformat(), str(i), "2026-01-01T12:00:00")
+                                for i in range(10001)))
+    snapshot = await api.export_data()
+    assert len(snapshot["daily_notes"]) == 10001
+    await api.import_data(snapshot)
+    assert (await api.export_data())["daily_notes"] == snapshot["daily_notes"]

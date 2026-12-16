@@ -12,7 +12,7 @@ from typing import Optional, Any, AsyncIterator
 import database as _pkg
 from project_colors import reconcile_colors
 from config import DEFAULT_ESTIMATED_SECONDS, RecurrenceFrequency
-from database.helpers import CHAT_API_KEY_SETTING, DATA_GENERATION_SETTING, DatabaseError, _decrypt_field, _encrypt_field, require_write_key
+from database.helpers import FEEDBACK_KEY_SETTING, LOCAL_CREDENTIALS, DATA_GENERATION_SETTING, DatabaseError, _decrypt_field, _encrypt_field, require_write_key
 
 logger = logging.getLogger(__name__)
 
@@ -500,10 +500,27 @@ class DatabaseCore:
             yield
             await self._prune_receipts(conn)
 
+    async def feedback_key(self):
+        from database.helpers import LOCKED_PLACEHOLDER, LockedDataWriteError, _is_encrypted
+        async with self.atomic() as conn:
+            try:
+                await require_write_key(conn)
+            except LockedDataWriteError:
+                return None
+            value = await self.get_setting(FEEDBACK_KEY_SETTING, "")
+            if not value:
+                return ""
+            if _is_encrypted(value):
+                plain = _decrypt_field(value, f"settings.value:{FEEDBACK_KEY_SETTING}")
+                return None if plain == LOCKED_PLACEHOLDER else plain
+            if await self.get_setting("encryption_enabled", False):
+                await self.set_setting(FEEDBACK_KEY_SETTING, value)
+            return value
+
     async def set_setting(self, key: str, value: Any, *, encrypt: bool = False) -> None:
         try:
             async with self._transaction() as conn:
-                if encrypt or key == CHAT_API_KEY_SETTING or key.startswith("remote_command:"):
+                if encrypt or key in LOCAL_CREDENTIALS or key.startswith("remote_command:"):
                     await require_write_key(conn)
                     value = _encrypt_field(value, f"settings.value:{key}")
                 await conn.execute(

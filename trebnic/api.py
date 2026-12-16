@@ -416,7 +416,7 @@ class TrebnicAPI:
         raw_entries = await db.load_time_entries()
         time_entries = [TimeEntry.from_dict(e).to_dict() for e in raw_entries]
 
-        raw_notes = await db.get_all_daily_notes(limit=10000)
+        raw_notes = await db.get_all_daily_notes(limit=None)
         daily_notes = [DailyNote.from_dict(n).to_dict() for n in raw_notes]
 
         settings: Dict[str, Any] = {}

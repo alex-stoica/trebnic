@@ -424,7 +424,7 @@ class RecordsMixin:
             logger.error(f"Error loading daily notes for range {start}-{end}: {e}")
             raise DatabaseError(f"Failed to load daily notes: {e}") from e
 
-    async def get_all_daily_notes(self, limit: int = 50, *, before: Optional[date] = None) -> List[Dict[str, Any]]:
+    async def get_all_daily_notes(self, limit: Optional[int] = 50, *, before: Optional[date] = None) -> List[Dict[str, Any]]:
         """Read nonempty notes, newest first."""
         query = "SELECT * FROM daily_notes"
         params = ()
@@ -441,7 +441,7 @@ class RecordsMixin:
                         if not note["content"].strip():
                             continue
                         result.append(note)
-                        if len(result) >= limit:
+                        if limit is not None and len(result) >= limit:
                             break
                     return result
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:

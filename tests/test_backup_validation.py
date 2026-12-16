@@ -258,3 +258,33 @@ async def test_invalid_snapshot_preserves_profile(services, fault):
     assert db.data_generation == generation
     assert (await db.load_task_by_id(task.id))["title"] == task.title
     assert (await db.get_daily_note(date.today()))["content"] == "Keep note"
+
+
+async def test_feedback_key_never_crosses_profile_boundary(services):
+    await db.set_setting("resend_api_key", "source-example")
+    data = await db.export_all()
+    assert "resend_api_key" not in data["settings"]
+    data["settings"]["resend_api_key"] = "old-backup"
+    await db.set_setting("resend_api_key", "local-example")
+    await restore_profile(data)
+    assert await db.feedback_key() == "local-example"
+    assert "resend_api_key" not in (await db.export_all())["settings"]
+
+
+async def test_feedback_key_encrypted_migrated_and_locked(services, unlocked):
+    from database.helpers import LockedDataWriteError
+
+    await db.set_setting("encryption_enabled", True)
+    await db.set_setting("encryption_key_hash", unlocked.get_key_verification_hash())
+    async with db._transaction() as conn:
+        await conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                           ("resend_api_key", '"legacy"'))
+    assert await db.feedback_key() == "legacy"
+    assert (await db.get_setting("resend_api_key")).startswith(ENCRYPTED_PREFIX)
+    await db.set_setting("resend_api_key", "secret")
+    assert await db.feedback_key() == "secret"
+    assert "resend_api_key" not in (await db.export_all())["settings"]
+    unlocked.lock()
+    assert await db.feedback_key() is None
+    with pytest.raises(LockedDataWriteError):
+        await db.set_setting("resend_api_key", "lost")

@@ -68,7 +68,9 @@ class TaskService:
             "b3bbc58fb13c858c4c2324751535efe5c65b8c5c85f5bfce3813d71b641fb9cf",
             "2701cbb77fe832a5a46693c808b53c91a581ce2d5ffeb6ae46aa5eeb6b51070f",
         }
-        current_key = await db.get_setting("resend_api_key", "")
+        current_key = await db.feedback_key()
+        if current_key is None:
+            return
         if not current_key or hashlib.sha256(current_key.encode()).hexdigest() in _REVOKED_KEY_HASHES:
             env_key = os.getenv("RESEND_API_KEY", "")
             # Priority: env var (if not revoked) > credentials.py > empty

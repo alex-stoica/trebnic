@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from database.helpers import (
     ALARM_GENERATION_SETTING,
     ALARM_ID_SETTINGS,
-    CHAT_API_KEY_SETTING,
+    LOCAL_CREDENTIALS,
     DATA_GENERATION_SETTING,
     BackupPasswordRequired,
     DatabaseError,
@@ -62,8 +62,8 @@ class DataOpsMixin:
 
                 settings: Dict[str, Any] = {}
                 async with conn.execute(
-                    "SELECT key, value FROM settings WHERE key NOT IN (?,?,?,?,?)",
-                    (CHAT_API_KEY_SETTING, DATA_GENERATION_SETTING, ALARM_GENERATION_SETTING, *ALARM_ID_SETTINGS),
+                    "SELECT key, value FROM settings WHERE key NOT IN (?,?,?,?,?,?)",
+                    (*LOCAL_CREDENTIALS, DATA_GENERATION_SETTING, ALARM_GENERATION_SETTING, *ALARM_ID_SETTINGS),
                 ) as cur:
                     for r in await cur.fetchall():
                         settings[r["key"]] = json.loads(r["value"])
@@ -199,7 +199,7 @@ class DataOpsMixin:
         local_keys = (
             auth.SETTING_ENCRYPTION_ENABLED, auth.SETTING_ENCRYPTION_SALT, auth.SETTING_KEY_VERIFICATION,
             auth.SETTING_KDF_METHOD, auth.SETTING_PASSKEY_ENABLED, auth.SETTING_BIOMETRIC_WRAPPED_KEY,
-            auth.SETTING_BIOMETRIC_SALT, auth.SETTING_FIELDS_MIGRATED, CHAT_API_KEY_SETTING,
+            auth.SETTING_BIOMETRIC_SALT, auth.SETTING_FIELDS_MIGRATED, *LOCAL_CREDENTIALS,
             DATA_GENERATION_SETTING, ALARM_GENERATION_SETTING, *ALARM_ID_SETTINGS,
         )
         crypto = registry.get(Services.CRYPTO)
@@ -520,8 +520,8 @@ class DataOpsMixin:
                         await conn.executemany(f"UPDATE {table} SET {assignments} WHERE {primary_key}=?", updates)
 
                 rows = await conn.execute_fetchall(
-                    "SELECT key,value FROM settings WHERE key=? OR key GLOB 'remote_command:*'",
-                    (CHAT_API_KEY_SETTING,),
+                    "SELECT key,value FROM settings WHERE key IN (?,?) OR key GLOB 'remote_command:*'",
+                    LOCAL_CREDENTIALS,
                 )
                 for key, raw in rows:
                     previous = json.loads(raw)

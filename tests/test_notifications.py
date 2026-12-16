@@ -468,3 +468,61 @@ async def test_start_notification_tracks_the_original_dataset(services, monkeypa
     locked = False
     await start(fresh)
     assert started == ["Replacement"]
+
+
+async def test_failed_desktop_digest_retries_until_sent(services, svc, monkeypatch):
+    from database import DatabaseError
+    now = datetime.now()
+    day = now.date().isoformat()
+    send = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(svc, "_deliver_immediate", send)
+    build = AsyncMock(side_effect=[DatabaseError("busy"), ("A", "B", None), ("A", "B", None)])
+    args = ("sample", time(0), day, now, build)
+    with pytest.raises(DatabaseError):
+        await svc._fire_digest_if_due(*args)
+    assert not await db.get_setting("last_sample_date")
+    await svc._fire_digest_if_due(*args)
+    assert not await db.get_setting("last_sample_date")
+    await svc._fire_digest_if_due(*args)
+    await svc._fire_digest_if_due(*args)
+    assert send.await_count == 2 and await db.get_setting("last_sample_date") == day
+
+
+async def test_desktop_retry_only_failed_nudge(services, svc, monkeypatch):
+    today = date.today()
+    tasks = [_make_task(today, task_id=i) for i in (101, 102)]
+    send = AsyncMock(side_effect=[True, False, True])
+    monkeypatch.setattr(svc, "_deliver_immediate", send)
+    assert not await svc._deliver_task_nudges_now(tasks, today)
+    assert await svc._deliver_task_nudges_now(tasks, today)
+    assert [call.kwargs["task_id"] for call in send.await_args_list] == [101, 102, 102]
+
+
+async def test_custom_reminder_retries_after_failure(services, svc, monkeypatch):
+    now = datetime.combine(date.today(), time(19))
+    item = _make_task(now.date())
+    item.reminder_time = "18:00"
+    send = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(svc, "_custom_reminder_tasks", AsyncMock(return_value=[item]))
+    monkeypatch.setattr(svc, "_deliver_immediate", send)
+    key = f"last_custom_reminder_{item.id}"
+    await svc._fire_custom_reminders(now)
+    assert not await db.get_setting(key)
+    await svc._fire_custom_reminders(now)
+    await svc._fire_custom_reminders(now)
+    assert send.await_count == 2 and await db.get_setting(key) == now.date().isoformat()
+
+
+async def test_inactivity_retry_preserves_prior_success(services, svc, monkeypatch):
+    now = datetime.combine(date.today(), time(19))
+    items = [_make_task(now.date(), task_id=i) for i in (101, 102)]
+    state = SimpleNamespace(quiet_hours_enabled=False, daily_digest_enabled=True, daily_digest_time=time(8))
+    send = AsyncMock(side_effect=[True, False, True])
+    monkeypatch.setattr(svc, "_inactivity_tasks", AsyncMock(return_value=items))
+    monkeypatch.setattr(svc, "_deliver_immediate", send)
+    await svc._fire_inactivity_reminder(state, now)
+    assert not await db.get_setting("last_inactivity_reminder_date")
+    await svc._fire_inactivity_reminder(state, now)
+    assert send.await_count == 3
+    assert [call.kwargs["task_id"] for call in send.await_args_list] == [101, 102, 102]
+    assert await db.get_setting("last_inactivity_reminder_date") == now.date().isoformat()

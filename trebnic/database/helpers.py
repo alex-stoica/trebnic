@@ -9,6 +9,8 @@ logger = logging.getLogger(__name__)
 
 LOCKED_PLACEHOLDER = "[Locked]"
 CHAT_API_KEY_SETTING = "claude_api_key"
+FEEDBACK_KEY_SETTING = "resend_api_key"
+LOCAL_CREDENTIALS = (CHAT_API_KEY_SETTING, FEEDBACK_KEY_SETTING)
 DATA_GENERATION_SETTING = "local_data_generation"
 ALARM_ID_SETTINGS = ("custom_reminder_alarm_ids", "inactivity_alarm_ids")
 ALARM_GENERATION_SETTING = "local_alarm_generation"

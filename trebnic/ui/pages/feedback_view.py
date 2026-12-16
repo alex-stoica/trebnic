@@ -121,7 +121,7 @@ class FeedbackPage:
                 return
 
             # Read credentials from DB directly — avoids field-value timing issues
-            api_key = await db.get_setting("resend_api_key", "")
+            api_key = await db.feedback_key()
             feedback_email = await db.get_setting("feedback_email", "")
             logger.debug("Feedback config: key=%s email=%s", bool(api_key), bool(feedback_email))
 
@@ -325,7 +325,7 @@ class FeedbackPage:
 
         # Load saved config from DB
         async def _load_config() -> None:
-            api_key = await db.get_setting("resend_api_key", "")
+            api_key = await db.feedback_key()
             email = await db.get_setting("feedback_email", "")
             if self._api_key_field:
                 self._api_key_field.value = api_key or ""
