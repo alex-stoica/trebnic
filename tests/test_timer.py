@@ -734,3 +734,66 @@ async def test_burst_of_stops_and_starts_has_no_orphans_or_duplicate_entries(tim
     cache.apply_spent.assert_called_with({1: expected})
     assert sum(ev == AppEvent.TIMER_STOPPED for ev, _ in events) == 30
     assert not timer.running and not timer._sessions
+
+
+@pytest.mark.parametrize("seconds", [15, 150])
+@pytest.mark.parametrize("name", ["complete_task", "delete_task"])
+async def test_remote_timer_rollback_and_retry(services, notification_timer, seconds, name):
+    from services.remote_commands import RemoteCommands
+
+    timer = notification_timer
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    item = await handler.api.add_task("Live")
+    cmd = {"name": name, "id": "live", "arguments": {"task_id": item.id}}
+    if name == "complete_task":
+        cmd["arguments"]["duration_minutes"] = 1
+    async with db._get_connection() as conn:
+        await conn.execute("""CREATE TEMP TRIGGER fail_live BEFORE INSERT ON settings
+            WHEN NEW.key='remote_command:live' BEGIN SELECT RAISE(ABORT,'busy'); END""")
+    stopped = []
+    event_bus.subscribe(AppEvent.TIMER_STOPPED, stopped.append)
+    assert timer.start(item)
+    entry = timer.current_entry
+    try:
+        Clock.value += timedelta(seconds=seconds)
+        with pytest.raises(DatabaseError):
+            await asyncio.wait_for(handler.execute(cmd), 3)
+        assert timer.running and timer.current_entry is entry and not stopped
+        assert not item.completed_at and item.spent_seconds == 0
+        row, = await db.load_time_entries()
+        assert row["id"] == entry.id and not row["end_time"]
+        async with db._get_connection() as conn:
+            await conn.execute("DROP TRIGGER fail_live")
+        Clock.value += timedelta(seconds=5)
+        result = await asyncio.wait_for(handler.execute(cmd), 3)
+        assert result["status"] == "applied" and not timer.running
+        assert await handler.execute(cmd) == result
+        await asyncio.wait_for(timer.wait_closed(), 3)
+        assert len(stopped) == 1
+        if name == "complete_task":
+            assert item.spent_seconds == (60 if seconds < 60 else seconds + 65)
+            assert item.spent_seconds == (await db.load_task_by_id(item.id))["spent_seconds"]
+            assert len(await db.load_time_entries()) == 1 + (seconds >= 60)
+        else:
+            assert not await db.load_time_entries() and await db.load_task_by_id(item.id) is None
+    finally:
+        timer.stop()
+        await timer.wait_closed()
+
+
+async def test_local_completion_rollback_keeps_timer(services, notification_timer, monkeypatch):
+    item = await TrebnicAPI(services).add_task("Running")
+    assert notification_timer.start(item)
+    try:
+        Clock.value += timedelta(seconds=120)
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "_finish_occurrence", AsyncMock(side_effect=DatabaseError("busy")))
+            with pytest.raises(DatabaseError):
+                await services.task.complete_task(item)
+        assert notification_timer.running and not item.spent_seconds
+        Clock.value += timedelta(seconds=30)
+        await services.task.complete_task(item)
+        assert not notification_timer.running and item.spent_seconds == 150
+    finally:
+        notification_timer.stop()
+        await notification_timer.wait_closed()

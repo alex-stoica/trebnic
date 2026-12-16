@@ -41,7 +41,7 @@ class RemoteCommands:
                     return await self.dispatch(name, args)
                 async with self.api.assistant_commands.lock:
                     return await self._write("remote_command:" + command_id, name, args)
-            except (ValueError, TypeError, KeyError) as exc:
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
                 return {"status": "failed", "error": str(exc)}
 
     async def _write(self, key, name, args):
@@ -49,13 +49,15 @@ class RemoteCommands:
         timer = registry.get(Services.TIMER) if name in ("complete_task", "delete_task") else None
         if timer and (previous := await db.remote_receipt(key)) is not None:
             return previous
-        # Drain timer writes before taking the database lock.
-        async with timer.finishing_task(task_id) if timer else nullcontext():
+        scope = timer.reserve_finish(task_id) if timer else nullcontext()
+        async with scope as stage:
             with _stage_state(self.api.state, task_id):
                 async with db.command_transaction():
                     previous = await db.remote_receipt(key)
                     if previous is not None:
                         return previous
+                    if stage:
+                        await stage()
                     result, _ = await self.api.assistant_commands.dispatch(name, args, self.api.state)
                     response = self._response(name, args, result)
                     await db.set_setting(key, json.dumps(response), encrypt=True)

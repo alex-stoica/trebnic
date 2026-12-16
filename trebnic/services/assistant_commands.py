@@ -1,5 +1,6 @@
 """Shared assistant operations on Trebnic data."""
 import asyncio
+from contextlib import aclosing
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional
@@ -8,7 +9,7 @@ from config import RecurrenceFrequency
 from database import db
 from formatters import TimeFormatter
 from i18n import format_date, t
-from models.entities import AppState, Task
+from models.entities import AppState, Task, TimeEntry
 from services.assistant_catalog import validate_arguments
 from services.recurrence import RecurrenceRule
 from services.stats import stats_service
@@ -47,7 +48,10 @@ def _resolve_when(args: Dict[str, Any]) -> Optional[datetime]:
             raise ValueError("Invalid ended_at") from None
         return ended_at.astimezone().replace(tzinfo=None) if ended_at.tzinfo else ended_at
     days_ago = args.get("days_ago", 0) or 0
-    return datetime.now() - timedelta(days=days_ago) if days_ago else None
+    now = datetime.now()
+    if days_ago >= now.toordinal():
+        raise ValueError("Invalid days_ago")
+    return now - timedelta(days=days_ago) if days_ago else None
 
 
 def _task_summary(task):
@@ -210,7 +214,7 @@ class AssistantCommands:
 
         if name == "get_tasks":
             tasks = await self._api.get_tasks(
-                project_id=args.get("project_id"),
+                project_id=args.get("project_id", ...),
                 due_before=_parse_date(args.get("due_before")),
                 due_after=_parse_date(args.get("due_after")),
             )
@@ -221,7 +225,7 @@ class AssistantCommands:
 
         if name == "get_done_tasks":
             tasks = await self._api.get_done_tasks(
-                project_id=args.get("project_id"),
+                project_id=args.get("project_id", ...),
                 limit=args.get("limit", 50),
                 due_before=_parse_date(args.get("due_before")), due_after=_parse_date(args.get("due_after")),
             )
@@ -284,13 +288,22 @@ class AssistantCommands:
 
         if name == "get_time_entries":
             task = await _resolve_task(state, args["task_id"])
-            entries = await self._api.get_time_entries(args["task_id"])
-            summaries = [_time_entry_summary(e) for e in entries]
-            total_seconds = sum(e.duration_seconds for e in entries)
+            offset = args.get("offset", 0)
+            end = offset + args.get("limit", 100)
+            entries = []
+            count = total_seconds = 0
+            async with aclosing(db.iter_time_entries_for_task(task.id)) as rows:
+                async for row in rows:
+                    entry = TimeEntry.from_dict(row)
+                    total_seconds += entry.duration_seconds
+                    if offset <= count < end:
+                        entries.append(_time_entry_summary(entry))
+                    count += 1
             return {
                 "task": task.title,
-                "entries": summaries,
-                "count": len(summaries),
+                "entries": entries,
+                "count": count,
+                "next_offset": end if end < count else None,
                 "total_seconds": total_seconds,
                 "total_minutes": total_seconds / 60,
             }, None
@@ -401,8 +414,8 @@ class AssistantCommands:
         status = args.get("status", "all")
         offset, limit = args.get("offset", 0), args.get("limit", 100)
         rows = await db.load_tasks_filtered(is_done=None if status == "all" else status == "completed",
-                                            project_ids=[project_id] if project_id is not None else None)
-        rows = [r for r in rows if r["project_id"] == project_id]
+                                            project_ids=[project_id] if project_id is not None else None,
+                                            unassigned_only=project_id is None)
         return {"project_id": project_id, "total": len(rows),
                 "next_offset": offset + limit if offset + limit < len(rows) else None,
                 "tasks": [dict(_task_summary(Task.from_dict(r)), is_done=bool(r["is_done"]))

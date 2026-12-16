@@ -208,6 +208,21 @@ class ChatGPTBridge:
             await self.runner.on_session_close()
             await self._halt()
 
+    async def _send_result(self, client, command, result):
+        payload = {"action": "result", "id": command["id"], "result": result}
+        url = self.url + "/api/device"
+        reply = await client.post(url, headers=self.headers, json=payload)
+        if reply.status_code == 413:
+            if command["name"].startswith("get_"):
+                payload["result"] = {"status": "failed", "error": "Result too large. Narrow the query or lower the limit."}
+            else:
+                payload["result"] = {k: result[k] for k in ("status", "task_id") if k in result}
+            reply = await client.post(url, headers=self.headers, json=payload)
+            if reply.status_code == 413:
+                return False
+        reply.raise_for_status()
+        return True
+
     async def listen(self):
         try:
             async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
@@ -216,12 +231,12 @@ class ChatGPTBridge:
                         response = await client.post(self.url + "/api/device", headers=self.headers,
                                                      json={"action": "poll"})
                         response.raise_for_status()
+                        retry = False
                         for command in response.json().get("commands", []):
                             result = await self.commands.execute(command)
-                            reply = await client.post(self.url + "/api/device", headers=self.headers,
-                                                      json={"action": "result", "id": command["id"], "result": result})
-                            reply.raise_for_status()
-                        self.status = "bridge_connected"
+                            if not await self._send_result(client, command, result):
+                                retry = True
+                        self.status = "bridge_retrying" if retry else "bridge_connected"
                     except (httpx.HTTPError, DatabaseError, sqlite3.Error, ValueError, KeyError, TypeError):
                         self.status = "bridge_retrying"
                     await asyncio.sleep(3)

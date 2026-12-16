@@ -3,7 +3,7 @@ import concurrent.futures
 import logging
 import hashlib
 import os
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Tuple, Optional
@@ -386,17 +386,26 @@ class TaskService:
             completed_at = min(completed_at, datetime.now())
         await self.save_edit(task, replace(task, completed_at=completed_at))
 
+    @asynccontextmanager
+    async def _finish_timer(self, task_id):
+        timer = registry.get(Services.TIMER)
+        scope = timer.reserve_finish(task_id) if timer else nullcontext()
+        async with scope as stage:
+            async with db.atomic() if stage else nullcontext():
+                if stage:
+                    await stage()
+                yield
+
     async def complete_task(self, task: Task, completed_at: Optional[datetime] = None, *, failed: bool = False) -> Optional[Task]:
         """Complete at the supplied time or now, returning any new occurrence."""
         now = datetime.now()
         completed_at = now if completed_at is None else min(completed_at, now)
-        timer = registry.get(Services.TIMER)
-        async with timer.finishing_task(task.id) if timer else nullcontext():
+        async with self._finish_timer(task.id):
             completed, successor = await db.complete_task_and_continue(
                 task.id, completed_at, failed, self._next_occurrence
             )
-            if completed is not None:
-                self._sync_task(task, completed)
+        if completed is not None:
+            self._sync_task(task, completed)
         return Task.from_dict(successor) if successor is not None else None
 
     @staticmethod
@@ -433,10 +442,8 @@ class TaskService:
     async def delete_task(self, task: Task) -> None:
         """Delete a task from the database. UI should call refresh() after this."""
         if task.id:
-            timer = registry.get(Services.TIMER)
-            if timer is not None:
-                await timer.finish_matching(lambda active: active.id == task.id)
-            await db.delete_task(task.id)
+            async with self._finish_timer(task.id):
+                await db.delete_task(task.id)
 
     async def delete_all_recurring_tasks(self, task: Task) -> int:
         """Delete linked occurrences and return their count."""

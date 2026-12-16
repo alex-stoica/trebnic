@@ -301,6 +301,7 @@ class TasksMixin:
         limit: Optional[int] = None,
         is_draft: Optional[bool] = False,
         unassigned_only: bool = False,
+        due_date_gte: Optional[date] = None,
     ) -> List[Dict[str, Any]]:
         """Load tasks with SQL-level filtering for efficient queries.
 
@@ -323,6 +324,10 @@ class TasksMixin:
             if due_date_lte is not None:
                 conditions.append("due_date IS NOT NULL AND due_date <= ?")
                 params.append(due_date_lte.isoformat())
+
+            if due_date_gte is not None:
+                conditions.append("due_date >= ?")
+                params.append(due_date_gte.isoformat())
 
             if due_date_gt is not None:
                 conditions.append("due_date IS NOT NULL AND due_date > ?")

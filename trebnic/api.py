@@ -15,6 +15,7 @@ Usage:
 """
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from types import EllipsisType
 from typing import Any, Dict, List, Optional
 
 from config import RecurrenceFrequency, normalize_color_scheme
@@ -253,42 +254,39 @@ class TrebnicAPI:
 
     async def get_tasks(
         self,
-        project_id: Optional[str] = None,
+        project_id: Optional[str] | EllipsisType = ...,
         due_before: Optional[date] = None,
         due_after: Optional[date] = None,
     ) -> List[Task]:
-        """Return pending tasks, optionally filtered by project and due date.
+        """Query pending tasks independently of UI filters.
 
-        Queries the database directly so callers are not coupled to UI
-        navigation state (selected_nav / task_filter).
-
-        Args:
-            project_id: Only return tasks in this project.
-            due_before: Only return tasks due on or before this date.
-            due_after: Only return tasks due after this date.
+        Both dates are inclusive. Omit project_id for all projects or pass
+        None for unassigned tasks.
         """
         rows = await db.load_tasks_filtered(
             is_done=False,
-            project_ids=[project_id] if project_id else None,
+            project_ids=[project_id] if isinstance(project_id, str) else None,
+            unassigned_only=project_id is None,
             due_date_lte=due_before,
-            due_date_gt=due_after,
+            due_date_gte=due_after,
         )
         return [Task.from_dict(r) for r in rows]
 
     async def get_done_tasks(
         self,
-        project_id: Optional[str] = None,
+        project_id: Optional[str] | EllipsisType = ...,
         limit: int = 50,
         due_before: Optional[date] = None,
         due_after: Optional[date] = None,
     ) -> List[Task]:
-        """Return completed tasks, optionally filtered by project and due date."""
+        """Completed tasks with the same filters as get_tasks."""
         rows = await db.load_tasks_filtered(
             is_done=True,
-            project_ids=[project_id] if project_id else None,
+            project_ids=[project_id] if isinstance(project_id, str) else None,
+            unassigned_only=project_id is None,
             limit=limit,
             due_date_lte=due_before,
-            due_date_gt=due_after,
+            due_date_gte=due_after,
         )
         return [Task.from_dict(r) for r in rows]
 

@@ -257,14 +257,18 @@ class RecordsMixin:
             raise DatabaseError(f"Failed to load time entries: {e}") from e
 
     async def load_time_entries_for_task(self, task_id: int) -> List[Dict[str, Any]]:
-        """Load time entries for a specific task."""
+        """Load one task's entries."""
+        return [row async for row in self.iter_time_entries_for_task(task_id)]
+
+    async def iter_time_entries_for_task(self, task_id: int):
         try:
             async with self._get_connection() as conn:
                 async with conn.execute(
-                    "SELECT * FROM time_entries WHERE task_id=? ORDER BY start_time DESC",
+                    "SELECT * FROM time_entries WHERE task_id=? ORDER BY start_time DESC, id DESC",
                     (task_id,)
                 ) as cursor:
-                    return [dict(r) async for r in cursor]
+                    async for row in cursor:
+                        yield dict(row)
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error loading time entries for task {task_id}: {e}")
             raise DatabaseError(f"Failed to load time entries: {e}") from e
@@ -301,9 +305,8 @@ class RecordsMixin:
     async def delete_time_entry(self, entry_id: int) -> None:
         """Delete a time entry."""
         try:
-            async with self._get_connection() as conn:
+            async with self._transaction() as conn:
                 await conn.execute("DELETE FROM time_entries WHERE id=?", (entry_id,))
-                await conn.commit()
         except (sqlite3.Error, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error deleting time entry {entry_id}: {e}")
             raise DatabaseError(f"Failed to delete time entry: {e}") from e

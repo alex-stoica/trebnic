@@ -34,6 +34,8 @@ class _Session:
     loop: Optional[asyncio.AbstractEventLoop] = None
     heartbeat_seconds: int = 0
     job: object = None
+    ready: Future[bool] = field(default_factory=Future)
+    finalized: bool = False
     notification: _NotificationStart | None = None
 
 
@@ -52,6 +54,7 @@ class TimerService:
         self._session: Optional[_Session] = None
         self._sessions: list[_Session] = []
         self._completing = Counter()
+        self._reservations = {}
         self._pending_restores = 0
         self._jobs = set()
         self._state_lock = RLock()
@@ -141,6 +144,8 @@ class TimerService:
                     request.saved.set_result(True)
                 elif session.entry.id is None:
                     session.entry.id = await self._time_entry_svc.save_time_entry(session.entry)
+                if not session.ready.done():
+                    session.ready.set_result(True)
             while session.end is None:
                 try:
                     await asyncio.wait_for(session.wake.wait(), timeout=1.0)
@@ -156,7 +161,8 @@ class TimerService:
                 if heartbeat:
                     await self._save_heartbeat(session)
             async with self._storage_lock:
-                await self._finalize_stop(session)
+                if not session.finalized:
+                    await self._finalize_stop(session)
         except asyncio.CancelledError:
             with self._state_lock:
                 self._detach(session)
@@ -170,6 +176,8 @@ class TimerService:
                     event_bus.emit(AppEvent.TIMER_FAILED, str(exc))
             return exc
         finally:
+            if not session.ready.done():
+                session.ready.set_result(False)
             if request := session.notification:
                 request.saved.set_exception(DatabaseError("Timer start was not confirmed"))
                 retry_stop = False
@@ -200,21 +208,33 @@ class TimerService:
                 session.loop.call_soon_threadsafe(session.wake.set)
             event_bus.emit(AppEvent.TIMER_STOPPING)
 
-    async def _finalize_stop(self, session: _Session) -> None:
-        entry = session.entry
-        elapsed = self._elapsed(session)
-        data = None
+    async def _persist_stop(self, entry, elapsed):
         if elapsed >= MIN_TIMER_SECONDS:
-            entry.end_time, entry.heartbeat_at = session.end, None
-            _, affected = await self._time_entry_svc.save_entry_with_recompute(entry)
-            self._apply_spent(affected)
-            data = {"task": session.task, "elapsed": elapsed}
-        elif entry.id is not None:
+            end = entry.start_time + timedelta(seconds=elapsed)
+            finished = replace(entry, end_time=end, heartbeat_at=None)
+            _, affected = await self._time_entry_svc.save_entry_with_recompute(finished)
+            return affected
+        if entry.id is not None:
             await self._time_entry_svc.delete_time_entry(entry.id)
+        return {}
+
+    def _notify_stopped(self, session, elapsed):
+        if elapsed >= MIN_TIMER_SECONDS:
+            session.entry.end_time, session.entry.heartbeat_at = session.end, None
+            data = {"task": session.task, "elapsed": elapsed}
+        else:
+            data = None
+        if not self._closed:
+            event_bus.emit(AppEvent.TIMER_STOPPED, data)
+            event_bus.emit(AppEvent.REFRESH_UI)
+
+    async def _finalize_stop(self, session: _Session) -> None:
+        elapsed = self._elapsed(session)
+        affected = await self._persist_stop(session.entry, elapsed)
+        if affected:
+            self._apply_spent(affected)
         with self._state_lock:
-            if not self._closed:
-                event_bus.emit(AppEvent.TIMER_STOPPED, data)
-                event_bus.emit(AppEvent.REFRESH_UI)
+            self._notify_stopped(session, elapsed)
 
     def _apply_spent(self, affected) -> None:
         if self._task_svc is not None:
@@ -281,10 +301,10 @@ class TimerService:
         await asyncio.gather(*(asyncio.wrap_future(j) if isinstance(j, Future) else j
                                for j in jobs))
 
-    async def finish_matching(self, predicate) -> None:
+    async def finish_matching(self, predicate, *, exclude=None) -> None:
         """Finish or retry matching sessions."""
         with self._state_lock:
-            sessions = [s for s in self._sessions if predicate(s.task)]
+            sessions = [s for s in self._sessions if s is not exclude and predicate(s.task)]
             if self._session in sessions:
                 self.stop()
             for session in sessions:
@@ -310,17 +330,65 @@ class TimerService:
                 self._pending_restores -= 1
 
     @asynccontextmanager
-    async def finishing_task(self, task_id):
+    async def _guard_start(self, task_id):
         with self._state_lock:
             self._completing[task_id] += 1
         try:
-            await self.finish_matching(lambda active: active.id == task_id)
             yield
         finally:
             with self._state_lock:
                 self._completing[task_id] -= 1
                 if not self._completing[task_id]:
                     del self._completing[task_id]
+
+    @asynccontextmanager
+    async def finishing_task(self, task_id):
+        async with self._guard_start(task_id):
+            await self.finish_matching(lambda active: active.id == task_id)
+            yield
+
+    @asynccontextmanager
+    async def reserve_finish(self, task_id):
+        owner = asyncio.current_task()
+        if self._reservations.get(owner) == task_id:
+            yield None
+            return
+        async with self._guard_start(task_id):
+            with self._state_lock:
+                session = self._session if self.active_task and self.active_task.id == task_id else None
+            await self.finish_matching(lambda task: task.id == task_id, exclude=session)
+            if session is None:
+                yield None
+                return
+            if not await asyncio.shield(asyncio.wrap_future(session.ready)):
+                raise DatabaseError("Timer start failed")
+            async with self._storage_lock:
+                if session is not self._session:
+                    if not session.finalized:
+                        raise DatabaseError("Timer changed during completion")
+                    yield None
+                    return
+                elapsed = None
+
+                async def stage():
+                    nonlocal elapsed
+                    elapsed = self._elapsed(session)
+                    await self._persist_stop(session.entry, elapsed)
+
+                self._reservations[owner] = task_id
+                try:
+                    yield stage
+                finally:
+                    self._reservations.pop(owner)
+                if elapsed is not None:
+                    with self._state_lock:
+                        session.finalized = True
+                        session.end = session.entry.start_time + timedelta(seconds=elapsed)
+                        if self._session is session:
+                            self._detach(session)
+                            event_bus.emit(AppEvent.TIMER_STOPPING)
+                        session.loop.call_soon_threadsafe(session.wake.set)
+                        self._notify_stopped(session, elapsed)
 
     def get_current_entry(self) -> Optional[TimeEntry]:
         """Return the active entry."""

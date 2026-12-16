@@ -484,16 +484,21 @@ class DatabaseCore:
             return {"status": "uncertain", "error": "Check the task before retrying."}
 
     @asynccontextmanager
-    async def command_transaction(self):
-        # Child tasks must wait for commit.
+    async def atomic(self):
         async with self._transaction() as conn:
-            await require_write_key(conn)
+            previous = self._command_owner
             self._command_owner = asyncio.current_task()
             try:
-                yield
-                await self._prune_receipts(conn)
+                yield conn
             finally:
-                self._command_owner = None
+                self._command_owner = previous
+
+    @asynccontextmanager
+    async def command_transaction(self):
+        async with self.atomic() as conn:
+            await require_write_key(conn)
+            yield
+            await self._prune_receipts(conn)
 
     async def set_setting(self, key: str, value: Any, *, encrypt: bool = False) -> None:
         try:

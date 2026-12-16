@@ -18,14 +18,15 @@ def command(name, description, properties=None, required=()):
         "type": "object", "properties": properties or {}, "required": list(required), "additionalProperties": False}}
 
 
-TASK = integer(1)
+TASK = integer(1, 2**53 - 1)
 PROJECT = {"type": ["string", "null"], "minLength": 1,
            "description": "Use the ID from get_projects, or null for no project."}
 DATE = {"type": ["string", "null"], "format": "date"}
 TITLE = string(minLength=1, maxLength=500)
 ESTIMATE = integer(1, 10080)
-WHEN = {"days_ago": integer(0), "ended_at": string("ISO local finish time; overrides days_ago.")}
-FILTERS = {"project_id": PROJECT, "due_before": DATE, "due_after": DATE}
+WHEN = {"days_ago": integer(0, date.max.toordinal() - 1), "ended_at": string("ISO local finish time; overrides days_ago.")}
+FILTERS = {"project_id": PROJECT, "due_before": {**DATE, "description": "Inclusive end."},
+           "due_after": {**DATE, "description": "Inclusive start."}}
 PAGE = {"limit": integer(1, 100), "offset": integer(0)}
 ID = {"task_id": TASK}
 REPEAT = {"frequency": string(enum=["days", "weeks", "months"]), "interval": integer(1, 1000),
@@ -36,7 +37,7 @@ TOOLS = [
             "due_date sets the first occurrence. Weekly weekdays (Monday=0) govern subsequent occurrences. Until is inclusive.",
             {"title": TITLE, "estimated_minutes": ESTIMATE, "due_date": DATE, "project_id": PROJECT, **REPEAT}, ["title"]),
     command("complete_task", "Complete a task, optionally recording work at a specified time.",
-            {**ID, "duration_minutes": integer(0), **WHEN}, ["task_id"]),
+            {**ID, "duration_minutes": integer(0, date.max.toordinal() * 1440), **WHEN}, ["task_id"]),
     command("delete_task", "Permanently delete the task and its time entries.", ID, ["task_id"]),
     command("rename_task", "Rename a task.", {**ID, "new_title": TITLE}, ["task_id", "new_title"]),
     command("postpone_task", "Postpone one day. Undated reading stays undated.", ID, ["task_id"]),
@@ -56,7 +57,7 @@ TOOLS = [
     command("set_recurrence", "Set a pending task's repeat rule. Weekdays use Monday=0. Until is inclusive.",
             {**ID, **REPEAT}, ["task_id", "frequency"]),
     command("clear_recurrence", "Stop recurrence and preserve the current due date.", ID, ["task_id"]),
-    command("get_time_entries", "List a task's logged work sessions.", ID, ["task_id"]),
+    command("get_time_entries", "Page through work sessions.", {**ID, **PAGE}, ["task_id"]),
     command("log_time", "Record work without completing the task. Supply duration and unit, or duration_minutes.",
             {**ID, "duration": {"type": "number", "exclusiveMinimum": 0}, "unit": string(enum=["minutes", "hours"]),
              "duration_minutes": {"type": "number", "exclusiveMinimum": 0}, **WHEN}, ["task_id"]),

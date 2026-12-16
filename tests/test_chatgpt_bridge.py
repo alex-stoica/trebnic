@@ -201,3 +201,42 @@ async def test_poll_survives_temporary_storage_failure(relay, monkeypatch, raw):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("name", ["get_tasks", "add_task"])
+@pytest.mark.parametrize("second_status", [200, 413])
+async def test_oversized_result_does_not_block_queue(relay, monkeypatch, name, second_status):
+    bridge = new_bridge()
+    bridge.url = "https://relay.example"
+    bridge.token = "fixture"
+    commands = [{"id": "big", "name": name}, {"id": "next", "name": "get_projects"}]
+    large = {"status": "applied", "task_id": 42, "text": "x" * 100001}
+    bridge.commands.execute = AsyncMock(side_effect=[large, {"status": "applied"}])
+    sent = []
+    done = asyncio.Event()
+
+    async def post(url, **kwargs):
+        body = kwargs["json"]
+        if body["action"] == "poll":
+            return Mock(json=lambda: {"commands": commands})
+        sent.append(body.copy())
+        if body["id"] == "next":
+            done.set()
+        return Mock(status_code=[413, second_status, 200][len(sent) - 1])
+
+    client = Mock()
+    client.__aenter__ = AsyncMock(return_value=SimpleNamespace(post=post))
+    client.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client)
+    job = asyncio.create_task(bridge.listen())
+    try:
+        await asyncio.wait_for(done.wait(), 2)
+        assert [p["id"] for p in sent] == ["big", "big", "next"]
+        assert sent[0]["result"] == large and bridge.commands.execute.await_count == 2
+        if name == "get_tasks":
+            assert sent[1]["result"]["status"] == "failed" and "limit" in sent[1]["result"]["error"]
+        else:
+            assert sent[1]["result"] == {"status": "applied", "task_id": 42}
+    finally:
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)

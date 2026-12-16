@@ -327,3 +327,52 @@ async def test_cancelled_receipt_isolated_from_other_tasks(services, monkeypatch
         await writer
     assert not await asyncio.wait_for(reader, 2)
     assert not services.state.tasks and not await db.remote_receipt("remote_command:cancel")
+
+
+@pytest.mark.parametrize("done", [False, True])
+async def test_project_and_inclusive_date_filters(services, done):
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    project = await handler.api.create_project("Folder")
+    day = date.today()
+    for title, pid, due in [("A", project.id, day), ("B", None, day - timedelta(days=1)),
+                            ("C", None, day), ("D", None, day + timedelta(days=1))]:
+        task = await handler.api.add_task(title, project_id=pid, due_date=due)
+        if done:
+            await handler.api.complete_task(task)
+    name = "get_done_tasks" if done else "get_tasks"
+    args = {"due_after": day.isoformat(), "due_before": day.isoformat()}
+    for filters, expected in [({}, {"A", "C"}), ({"project_id": None, "limit": 1}, {"C"}),
+                              ({"project_id": project.id}, {"A"})]:
+        result = await handler.dispatch(name, {**args, **filters})
+        assert {item["title"] for item in result["tasks"]} == expected
+
+
+async def test_time_entry_pages_keep_totals_and_order(services):
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    task = await handler.api.add_task("Archive")
+    async with db._transaction() as conn:
+        await conn.executemany("INSERT INTO time_entries(task_id,start_time,end_time) VALUES(?,?,?)",
+                               [(task.id, "2024-01-01T10:00:00", "2024-01-01T10:00:30")] * 1000)
+    args = {"task_id": task.id}
+    ids = []
+    for offset in range(0, 1000, 100):
+        page = await handler.dispatch("get_time_entries", args)
+        assert page["count"] == 1000 and page["total_seconds"] == 30000 and page["total_minutes"] == 500
+        assert len(page["entries"]) == 100
+        ids.extend(e["id"] for e in page["entries"])
+        assert page["next_offset"] == (offset + 100 if offset < 900 else None)
+        args["offset"] = page["next_offset"]
+    assert ids == sorted(set(ids), reverse=True) and len(ids) == 1000
+
+
+@pytest.mark.parametrize("name", ["log_time", "complete_task"])
+@pytest.mark.parametrize("when", [{"days_ago": 10**30}, {"days_ago": date.today().toordinal()},
+                                  {"ended_at": "0001-01-01T00:00:00"}])
+async def test_invalid_date_does_not_interrupt_commands(services, name, when):
+    handler = RemoteCommands(TrebnicAPI(services), lambda: False)
+    task = await handler.api.add_task("Bounds")
+    args = {"task_id": task.id, "duration_minutes": 5, **when}
+    result = await handler.execute({"name": name, "id": "bad", "arguments": args})
+    assert result["status"] == "failed"
+    assert not await db.load_time_entries() and not task.completed_at
+    assert (await handler.execute({"name": "get_tasks", "id": "next"}))["count"] == 1
