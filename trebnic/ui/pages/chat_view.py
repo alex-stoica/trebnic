@@ -8,7 +8,6 @@ import logging
 from typing import Any, Callable, Dict, List, Optional
 
 import flet as ft
-import httpx
 
 from config import (
     BORDER_RADIUS,
@@ -67,7 +66,7 @@ class ChatView:
 
     def _reset_conversation(self) -> None:
         """Reset conversation state for a fresh chat session."""
-        self._messages.clear()
+        self._messages = []
 
     # ── Chat bubbles ───────────────────────────────────────────────────
 
@@ -144,7 +143,10 @@ class ChatView:
 
         # Clear input and add user bubble
         self._input_field.value = ""
+        messages = self._messages
         await self.voice.cancel()
+        if messages is not self._messages:
+            return
         self._add_bubble(self._user_bubble(text))
 
         # Add to conversation history
@@ -155,8 +157,10 @@ class ChatView:
 
         try:
             response_text, tool_actions = await self.claude_service.chat(
-                self._messages, self.state,
+                messages, self.state,
             )
+            if messages is not self._messages:
+                return
 
             # Show tool action chips
             for action in tool_actions:
@@ -168,16 +172,15 @@ class ChatView:
             # Add to conversation history
             self._messages.append({"role": "assistant", "content": response_text})
 
-        except ValueError as exc:
-            self._add_bubble(self._error_bubble(str(exc)))
-        except httpx.HTTPError as exc:
-            logger.exception("Chat error")
-            self._add_bubble(self._error_bubble(friendly_http_error(exc)))
         except Exception as exc:
-            logger.exception("Unexpected chat error")
-            self._add_bubble(self._error_bubble(friendly_http_error(exc)))
+            if messages is self._messages:
+                if not isinstance(exc, ValueError):
+                    logger.exception("Chat error")
+                detail = str(exc) if isinstance(exc, ValueError) else friendly_http_error(exc)
+                self._add_bubble(self._error_bubble(detail))
         finally:
-            self._set_loading(False)
+            if messages is self._messages:
+                self._set_loading(False)
 
     def _add_bubble(self, bubble: ft.Control) -> None:
         """Add a chat bubble to the display column."""
@@ -186,7 +189,7 @@ class ChatView:
             self._chat_column.update()
             # Scroll to bottom
             if self._scroll_column:
-                self._scroll_column.scroll_to(offset=-1, duration=200)
+                self.page.run_task(self._scroll_column.scroll_to, offset=-1, duration=200)
 
     def _set_loading(self, loading: bool) -> None:
         """Show or hide the loading indicator."""

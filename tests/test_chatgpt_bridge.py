@@ -240,3 +240,24 @@ async def test_oversized_result_does_not_block_queue(relay, monkeypatch, name, s
     finally:
         job.cancel()
         await asyncio.gather(job, return_exceptions=True)
+
+
+async def test_reset_requires_local_disconnect(services, relay):
+    from database import DatabaseError, db
+
+    bridge = new_bridge()
+    services.task.before_reset = bridge.stop
+    task = await services.task.add_task("existing")
+    await bridge.start("https://relay.example", "fixture")
+    await asyncio.wait_for(relay.wait(), 2)
+    remove = bridge._storage.remove
+    bridge._storage.remove = AsyncMock()
+    with pytest.raises(DatabaseError):
+        await services.task.reset()
+    assert not bridge.running and await db.load_task_by_id(task.id)
+    bridge._storage.remove = remove
+    await services.task.reset()
+    reopened = new_bridge()
+    await reopened.resume()
+    assert not reopened.running and not reopened.token
+    await reopened.close()

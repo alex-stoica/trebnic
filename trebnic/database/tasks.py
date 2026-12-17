@@ -41,6 +41,9 @@ class TasksMixin:
                         if values[key] != old and values[key] != t[key]:
                             raise TaskEditConflict("Task changed since editing began")
                     values.update((key, value) for key, value in t.items() if key != "created_at")
+                    if (previous["due_date"] and values["due_date"] is None
+                            and values["recurrent"] and not values["recurrence_from_completion"]):
+                        raise DatabaseError("Clear recurrence before removing its due date")
                     if append_note is not None:
                         if values["notes"] == LOCKED_PLACEHOLDER:
                             raise LockedDataWriteError("Unlock the task before adding a note")
@@ -302,7 +305,10 @@ class TasksMixin:
         is_draft: Optional[bool] = False,
         unassigned_only: bool = False,
         due_date_gte: Optional[date] = None,
-    ) -> List[Dict[str, Any]]:
+        calendar_range: Optional[tuple[date, date]] = None,
+        with_reminder: bool = False,
+        page_offset: int | None = None,
+    ) -> List[Dict[str, Any]] | tuple[List[Dict[str, Any]], int]:
         """Load tasks with SQL-level filtering for efficient queries.
 
         completed_on: tasks completed on this calendar day. Uses an index-friendly
@@ -340,15 +346,34 @@ class TasksMixin:
             if due_date_is_null is True:
                 conditions.append("due_date IS NULL")
 
+            if with_reminder:
+                conditions.append("reminder_time IS NOT NULL AND reminder_time != ''")
+
+            if calendar_range is not None:
+                start, end = calendar_range
+                low = start.isoformat()
+                high = (end + timedelta(days=1)).isoformat()
+                conditions.append(
+                    "((is_done = 0 AND due_date >= ? AND due_date < ?) "
+                    "OR (is_done = 1 AND completed_at IS NULL AND due_date >= ? AND due_date < ?) "
+                    "OR (is_done = 1 AND completed_at >= ? AND completed_at < ?))"
+                )
+                params.extend((low, high) * 3)
+
             if completed_on is not None:
                 day_start = datetime.combine(completed_on, datetime.min.time()).isoformat()
                 next_day = datetime.combine(
                     completed_on + timedelta(days=1), datetime.min.time()
                 ).isoformat()
-                conditions.append(
-                    "((completed_at >= ? AND completed_at < ?) "
-                    "OR (completed_at IS NULL AND due_date = ?))"
-                )
+                if is_done is True:
+                    conditions.append(
+                        "id IN (SELECT id FROM tasks WHERE is_done=1 AND completed_at >= ? AND completed_at < ? "
+                        "UNION ALL SELECT id FROM tasks WHERE is_done=1 AND completed_at IS NULL AND due_date = ?)"
+                    )
+                else:
+                    conditions.append(
+                        "((completed_at >= ? AND completed_at < ?) OR (completed_at IS NULL AND due_date = ?))"
+                    )
                 params.extend([day_start, next_day, completed_on.isoformat()])
 
             if unassigned_only:
@@ -359,6 +384,22 @@ class TasksMixin:
                 params.extend(project_ids)
 
             where_clause = " AND ".join(conditions) if conditions else "1=1"
+            if page_offset is not None:
+                if limit is None or limit < 1 or page_offset < 0:
+                    raise ValueError("Invalid task page")
+                query = f"""
+                    WITH matching AS (SELECT id, sort_order FROM tasks WHERE {where_clause}),
+                    page AS (SELECT id FROM matching ORDER BY sort_order, id LIMIT ? OFFSET ?)
+                    SELECT t.*, totals.total
+                    FROM (SELECT count(*) AS total FROM matching) AS totals
+                    LEFT JOIN page ON 1
+                    LEFT JOIN tasks t ON t.id = page.id
+                    ORDER BY t.sort_order, t.id
+                """
+                async with self._get_connection() as conn:
+                    rows = await conn.execute_fetchall(query, (*params, limit, page_offset))
+                return [_deserialize_task_row(r) for r in rows if r["id"] is not None], rows[0]["total"]
+
             query = f"SELECT * FROM tasks WHERE {where_clause} ORDER BY sort_order, id"
 
             if limit is not None:

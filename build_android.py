@@ -25,6 +25,15 @@ class AndroidBuild(Command):
         content = json.dumps(info)
         if not asset.exists() or asset.read_text(encoding="utf-8") != content:
             asset.write_text(content, encoding="utf-8")
+        patterns = self.get_pyproject("tool.flet.app.exclude") or []
+        excluded = list(getattr(self.options, "exclude", None) or [])
+        for pattern in patterns:
+            if "*" in pattern:
+                excluded.extend(sorted(p.relative_to(self.package_app_path).as_posix()
+                                       for p in self.package_app_path.glob(pattern)))
+            else:
+                excluded.append(pattern)
+        self.options.exclude = list(dict.fromkeys(excluded))
         return super().package_python_app()
 
     def missing_registrations(self):

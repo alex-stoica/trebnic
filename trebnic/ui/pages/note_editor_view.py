@@ -177,7 +177,8 @@ class NoteEditorView:
         self.page.update()
 
     async def _on_note_change(self, event: ft.ControlEvent) -> None:
-        await self._save_draft(event.control)
+        if await self._save_draft(event.control):
+            ft.context.disable_auto_update()
 
     def discard_draft(self) -> None:
         self._refine_field = self._mic_btn = None

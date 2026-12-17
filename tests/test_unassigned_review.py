@@ -131,7 +131,7 @@ async def test_tap_opens_unassigned_view_and_refreshes_schedule(services, review
     view = SimpleNamespace(nav_manager=Mock(), page=Mock(), tasks_view=SimpleNamespace(_refresh_async=AsyncMock()))
     await app.TrebnicApp._on_notification_tapped(view, data)
     view.nav_manager.select_nav.assert_called_once_with(NavItem.UNASSIGNED)
-    view.tasks_view._refresh_async.assert_awaited_once()
+    view.tasks_view._refresh_async.assert_not_awaited()
     review.reschedule_digests.assert_awaited_once()
 
 

@@ -8,7 +8,7 @@ import flet as ft
 import asyncio
 import logging
 from typing import List, Callable, Optional
-from datetime import date as date_type, datetime, timedelta
+from datetime import date as date_type, datetime
 from ui.dialogs.base import open_dialog
 
 from config import COLORS, ANIMATION_DELAY, FONT_SIZE_XL, FONT_SIZE_LG, FONT_SIZE_BASE, NavItem
@@ -136,7 +136,6 @@ class TaskActionHandler:
         duration = ft.Text("15 min", size=FONT_SIZE_LG)
         error = ft.Text(size=FONT_SIZE_BASE, color=COLORS["danger"])
         busy = False
-        recorded = False
 
         def changed(e):
             minutes = int(round(float(e.control.value) / 15)) * 15
@@ -147,7 +146,7 @@ class TaskActionHandler:
                            label="{value} min", on_change=changed)
 
         async def finish(minutes):
-            nonlocal busy, recorded
+            nonlocal busy
             if busy:
                 return
             busy = True
@@ -155,13 +154,7 @@ class TaskActionHandler:
                 action.disabled = True
             dialog.update()
             try:
-                if minutes and not recorded:
-                    ended = datetime.now()
-                    _, affected = await self._time_entry_svc.add_manual_entry(
-                        task.id, ended - timedelta(minutes=minutes), ended)
-                    self._service.apply_spent(affected)
-                    recorded = True
-                await self._do_complete_async(task)
+                await self._do_complete_async(task, duration_seconds=minutes * 60)
             except Exception:
                 logger.exception("Failed to complete task with duration")
                 error.value = t("completion_save_failed")
@@ -187,13 +180,17 @@ class TaskActionHandler:
             ],
         )
 
-    async def _do_complete_async(self, task: Task, completed_at=None, offer_add_time: bool = False) -> None:
+    async def _do_complete_async(
+        self, task: Task, completed_at=None, offer_add_time: bool = False, *, duration_seconds: int = 0,
+    ) -> None:
         """Complete the task. completed_at defaults to now.
 
         When offer_add_time is set (no time was tracked), show an 'Add time'
         snackbar action that opens the manual entry editor for this task.
         """
-        new_task = await self._service.complete_task(task, completed_at=completed_at)
+        new_task = await self._service.complete_task(
+            task, completed_at=completed_at, duration_seconds=duration_seconds
+        )
         event_bus.emit(AppEvent.TASK_COMPLETED, task)
         if new_task:
             self._snack.show(t("next_occurrence_scheduled").format(date=format_date(new_task.due_date, "%b %d")))
@@ -331,7 +328,14 @@ class TaskActionHandler:
 
     def _on_assign_project(self, task: Task) -> None:
         """Handle task assign project request."""
-        self._task_dialogs.assign_project(task)
+        async def open_picker():
+            await self._service.ensure_history()
+            self._task_dialogs.assign_project(task)
+
+        if self._state.history_loaded:
+            self._task_dialogs.assign_project(task)
+        else:
+            self._page.run_task(open_picker)
 
     def _on_date_picker(self, task: Task) -> None:
         """Handle task date picker request."""

@@ -3,6 +3,7 @@ from unittest.mock import Mock
 import flet as ft
 import pytest
 import i18n
+from database import db
 from models.entities import AppState, Task
 from ui.pages.calendar_view import CalendarView
 from ui.pages.task_view import TasksView
@@ -53,3 +54,22 @@ def test_calendar_matches_history_status_and_navigation_range(monkeypatch, langu
     start, _ = view.get_visible_range()
     buttons[1].on_click(None)
     assert (view.get_visible_range()[0] - start).days == (4 if mobile else 7)
+
+
+async def test_calendar_window_uses_completion_and_legacy_due_dates(services):
+    start = date(2026, 1, 30)
+    end = start + timedelta(days=3)
+    after = end + timedelta(days=1)
+    for title, due, done, completed in [
+        ("start", start, False, None),
+        ("outside", after, False, None),
+        ("moved", after, True, datetime.combine(end, datetime.max.time())),
+        ("outside done", start, True, datetime.combine(after, datetime.min.time())),
+        ("legacy", end, True, None),
+    ]:
+        task = Task(title, 0, 0, None, due, completed_at=completed)
+        await db.save_task(task.to_dict(is_done=done))
+    window = await services.task.get_calendar_tasks(start, end)
+    assert set(window) == {start, end}
+    assert [task.title for task in window[start][0]] == ["start"]
+    assert {task.title for task in window[end][1]} == {"moved", "legacy"}

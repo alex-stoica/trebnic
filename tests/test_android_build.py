@@ -73,8 +73,12 @@ def test_bundled_version_matches_android_build_options(build, tmp_path, monkeypa
     build.package_app_path = tmp_path
     build.options = argparse.Namespace(build_version="2.0" if override else None,
                                        build_number=99 if override else None)
-    build.get_pyproject = {"project.version": "1.0", "tool.flet.build_number": 10}.get
+    build.get_pyproject = {"project.version": "1.0", "tool.flet.build_number": 10,
+                           "tool.flet.app.exclude": ["*.md", ".env.*", "*.db", "storage"]}.get
+    for name in ("notes.md", ".env.local", "tasks.db"):
+        (tmp_path / name).touch()
     def inspect_bundle():
+        assert set(build.options.exclude) == {"notes.md", ".env.local", "tasks.db", "storage"}
         metadata = json.loads((tmp_path / "_build_info.json").read_text(encoding="utf-8"))
         assert metadata == ({"version": "2.0", "build": 99} if override else {"version": "1.0", "build": 10})
     monkeypatch.setattr(Command, "package_python_app", lambda self: inspect_bundle())

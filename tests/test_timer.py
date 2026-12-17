@@ -251,6 +251,7 @@ async def test_stop_hides_once_and_refreshes_once(timer_env, elapsed, nav, monke
     app = TrebnicApp.__new__(TrebnicApp)
     app.state = AppState(selected_nav=nav, current_page=PageType.TASKS)
     app.service = Mock(refresh_state_tasks=AsyncMock(), get_filtered_tasks=AsyncMock(return_value=([], [])))
+    app.service.get_calendar_tasks = AsyncMock(return_value={})
     app.page = Mock(overlay=[])
     app.page_content = Mock()
     app.calendar_view = Mock(get_visible_range=Mock(return_value=(None, None)), _load_note_dates=AsyncMock())
@@ -277,10 +278,12 @@ async def test_stop_hides_once_and_refreshes_once(timer_env, elapsed, nav, monke
         widget.update.assert_called_once_with()
         assert snack.snack.open
         app.page.update.assert_called_once_with()
-        app.service.refresh_state_tasks.assert_awaited_once()
         if nav == NavItem.CALENDAR:
-            app.calendar_view.build.assert_called_once_with()
+            app.service.refresh_state_tasks.assert_not_awaited()
+            app.service.get_calendar_tasks.assert_awaited_once()
+            app.calendar_view.build.assert_called_once_with({})
         else:
+            app.service.refresh_state_tasks.assert_awaited_once()
             app.service.get_filtered_tasks.assert_awaited_once()
     finally:
         sub.unsubscribe()

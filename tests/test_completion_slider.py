@@ -117,12 +117,17 @@ async def test_notification_dialog_open_before_restore_cannot_change_reused_task
 async def test_retry_does_not_duplicate_saved_time(services, monkeypatch):
     task = await TrebnicAPI(services).add_task("Retry")
     h = handler(services)
-    h._do_complete_async = AsyncMock(side_effect=[RuntimeError("save failed"), None])
+    finish = db._finish_occurrence
+    monkeypatch.setattr(db, "_finish_occurrence", AsyncMock(side_effect=RuntimeError("save failed")))
     h._show_completion_time(task)
     dialog = h._page.show_dialog.call_args.args[0]
     monkeypatch.setattr(type(dialog), "update", lambda self: None)
     dialog.actions[2].on_click(None)
     fn, minutes = h._page.run_task.call_args.args
     await fn(minutes)
+    assert not await db.load_time_entries_for_task(task.id)
+    assert task.spent_seconds == 0
+    monkeypatch.setattr(db, "_finish_occurrence", finish)
     await fn(minutes)
+    assert task.completed_at and task.spent_seconds == minutes * 60
     assert len(await services.time_entry.load_time_entries_for_task(task.id)) == 1

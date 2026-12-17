@@ -447,3 +447,25 @@ async def test_no_prompt_never_retrieves_a_biometric_secret(monkeypatch):
     assert not service.is_available
     assert await service.retrieve_key_with_biometric("id", AsyncMock()) is None
     backend.get_password.assert_not_called()
+
+
+async def test_legacy_snapshots_removed_by_encryption_and_reset(auth, services, tmp_path):
+    await services.task.add_task("private")
+    async with db._get_connection() as conn:
+        for column in ("reminder_time", "reminder_weekdays", "postponements",
+                       "initial_estimated_seconds", "is_failed"):
+            await conn.execute(f"ALTER TABLE tasks DROP COLUMN {column}")
+        await conn.commit()
+    await db.close()
+    await db.init_db()
+    snapshots = list(tmp_path.glob("trebnic-before-*.db"))
+    assert len(snapshots) == 2
+    export = tmp_path / "trebnic-before-personal.db"
+    export.write_bytes(b"personal")
+    await auth.setup_master_password("temporary password")
+    for path in snapshots:
+        assert not path.exists()
+        path.touch()
+    await services.task.reset()
+    assert not any(path.exists() for path in snapshots)
+    assert export.read_bytes() == b"personal"

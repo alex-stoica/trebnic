@@ -113,7 +113,8 @@ class FeedbackPage:
     async def _on_send_click(self, e: ft.ControlEvent) -> None:
         """Handle send feedback button click (async — Flet awaits this natively)."""
         try:
-            message = (self._message_field.value if self._message_field else None) or ""
+            field = self._message_field
+            message = (field.value if field else None) or ""
             category = (self._category_dd.value if self._category_dd else None) or ""
 
             if not message.strip():
@@ -140,7 +141,7 @@ class FeedbackPage:
 
             if error is None:
                 self.snack.show(t("feedback_sent"), COLORS["green"])
-                if self._message_field:
+                if field is self._message_field and field.value == message:
                     self._message_field.value = ""
                     self._message_field.update()
             else:

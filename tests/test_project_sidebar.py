@@ -26,7 +26,7 @@ def test_project_group_disclosure_selection_and_rebuild(mobile):
     nav_content = ft.Column([app.nav_projects, app.projects_items])
     app.nav_manager.wire(
         {NavItem.PROJECTS: app.nav_projects}, app.project_btns, app.projects_items,
-        drawer, sidebar, ft.IconButton(), nav_content, None, None, None, None,
+        drawer, sidebar, ft.IconButton(), nav_content, None, None, None,
     )
     app.nav_manager.handle_resize(mobile)
     assert (drawer.controls[0].content if mobile else sidebar.content) is nav_content

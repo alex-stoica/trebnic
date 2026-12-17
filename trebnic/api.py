@@ -83,17 +83,9 @@ class TrebnicAPI:
         Returns:
             The next recurring task if one was created, None otherwise.
         """
-        if ended_at is None:
-            ended_at = datetime.now()
-
-        if duration_seconds > 0:
-            # Canonical: the entry is the source of truth; recompute updates the cache.
-            _, affected = await self._svc.time_entry.add_manual_entry(
-                task.id, ended_at - timedelta(seconds=duration_seconds), ended_at
-            )
-            self._svc.task.apply_spent(affected)
-
-        next_task = await self._svc.task.complete_task(task, completed_at=ended_at)
+        next_task = await self._svc.task.complete_task(
+            task, completed_at=ended_at, duration_seconds=duration_seconds
+        )
 
         self._svc.state_manager.move_to_done(task)
         event_bus.emit(AppEvent.TASK_COMPLETED, task)
@@ -129,24 +121,18 @@ class TrebnicAPI:
         Returns:
             The completed Task.
         """
-        if completed_at is None:
-            completed_at = datetime.now()
-        if estimated_seconds is None:
-            estimated_seconds = duration_seconds
-
-        task = await self._svc.task.add_task(
-            title=title,
-            project_id=project_id,
-            estimated_seconds=estimated_seconds,
-            due_date=due_date,
-        )
-        # Canonical spent comes from the entry; completion stamped via the service.
-        # The task isn't in AppState yet, so sync its cached total directly.
-        _, affected = await self._svc.time_entry.add_manual_entry(
-            task.id, completed_at - timedelta(seconds=duration_seconds), completed_at
-        )
-        task.spent_seconds = affected.get(task.id, task.spent_seconds)
-        await self._svc.task.complete_task(task, completed_at=completed_at)
+        if type(duration_seconds) is not int or duration_seconds <= 0:
+            raise ValueError("Expected positive whole seconds")
+        async with db.atomic():
+            task = await self._svc.task.add_task(
+                title=title,
+                project_id=project_id,
+                estimated_seconds=duration_seconds if estimated_seconds is None else estimated_seconds,
+                due_date=due_date,
+            )
+            await self._svc.task.complete_task(
+                task, completed_at=completed_at, duration_seconds=duration_seconds
+            )
 
         self._svc.state_manager.add_done_task(task)
         event_bus.emit(AppEvent.TASK_CREATED, task)
@@ -263,14 +249,24 @@ class TrebnicAPI:
         Both dates are inclusive. Omit project_id for all projects or pass
         None for unassigned tasks.
         """
-        rows = await db.load_tasks_filtered(
+        rows = await db.load_tasks_filtered(**self._pending_filters(project_id, due_before, due_after))
+        return [Task.from_dict(r) for r in rows]
+
+    async def get_tasks_page(self, *, offset, limit, project_id=..., due_before=None, due_after=None):
+        rows, total = await db.load_tasks_filtered(
+            **self._pending_filters(project_id, due_before, due_after), page_offset=offset, limit=limit
+        )
+        return [Task.from_dict(r) for r in rows], total
+
+    @staticmethod
+    def _pending_filters(project_id, due_before, due_after):
+        return dict(
             is_done=False,
             project_ids=[project_id] if isinstance(project_id, str) else None,
             unassigned_only=project_id is None,
             due_date_lte=due_before,
             due_date_gte=due_after,
         )
-        return [Task.from_dict(r) for r in rows]
 
     async def get_done_tasks(
         self,
@@ -387,18 +383,14 @@ class TrebnicAPI:
         "default_estimated_minutes", "email_weekly_stats", "language", "color_scheme",
         "notifications_enabled", "notify_timer_complete",
         "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
-        "daily_digest_enabled", "daily_digest_time",
+        "daily_digest_enabled", "daily_digest_time", "reading_suggestions_enabled",
         "evening_preview_enabled", "evening_preview_time",
         "overdue_nudge_enabled", "overdue_nudge_time",
         "task_nudges_enabled", "task_nudge_time",
     }
 
     async def export_data(self) -> Dict[str, Any]:
-        """Export a full-fidelity snapshot of all data.
-
-        The output is suitable for ``import_data()`` and round-trips
-        losslessly: export -> import -> export yields identical output.
-        """
+        """Export restorable plaintext when unlocked. Profile backups retain encryption."""
         projects = [Project.from_dict(p).to_dict() for p in await db.load_projects()]
 
         all_rows = await db.load_tasks()
@@ -491,6 +483,7 @@ class TrebnicAPI:
         self._svc.state.color_scheme = normalize_color_scheme(await db.get_setting("color_scheme"))
         self._svc.state.notifications_enabled = await db.get_setting("notifications_enabled", False)
         self._svc.state.notify_timer_complete = await db.get_setting("notify_timer_complete", True)
+        self._svc.state.reading_suggestions_enabled = await db.get_setting("reading_suggestions_enabled", True)
         await SettingsService.load_quiet_hours(self._svc.state)
         self._svc.state.daily_digest_enabled = await db.get_setting("daily_digest_enabled", True)
         digest_time_str = await db.get_setting("daily_digest_time", "08:00")

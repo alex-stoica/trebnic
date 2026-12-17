@@ -106,6 +106,7 @@ class DataOpsMixin:
 
         async def clear():
             async with self._transaction(replace_data=True) as conn:
+                self.remove_migration_backups()
                 for table in ("time_entries", "tasks", "projects", "daily_notes", "notification_actions"):
                     await conn.execute(f"DELETE FROM {table}")
                 await conn.execute("DELETE FROM settings WHERE key NOT IN (?,?)", ALARM_ID_SETTINGS)
@@ -384,7 +385,12 @@ class DataOpsMixin:
         project_ids = unique_ids(projects, "project", str)
         task_ids = unique_ids(tasks, "task", int)
         unique_ids(time_entries, "time entry", int)
+        from config import RecurrenceFrequency
+
+        frequencies = tuple(f.value for f in RecurrenceFrequency)
         for t in tasks:
+            if t.get("recurrence_frequency", "weeks") not in frequencies:
+                raise DatabaseError("Invalid recurrence frequency")
             if t.get("project_id") is not None and t["project_id"] not in project_ids:
                 raise DatabaseError("Unknown task project_id")
             for field in ("recurrence_weekdays", "reminder_weekdays"):
@@ -532,5 +538,7 @@ class DataOpsMixin:
                     "INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)",
                     [(key, json.dumps(value)) for key, value in settings.items()],
                 )
+                if encrypt_fn:
+                    self.remove_migration_backups()
         except (sqlite3.Error, ValueError, TypeError) as exc:
             raise DatabaseError("Failed to migrate encrypted data") from exc

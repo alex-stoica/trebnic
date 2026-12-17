@@ -11,6 +11,7 @@ Usage:
     pending, done = await svc.task.get_filtered_tasks(nav=NavItem.TODAY)
     await shutdown()
 """
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -80,6 +81,12 @@ async def bootstrap(
     time_entry_service = TimeEntryService()
     settings_service = SettingsService(state)
     timer_service = TimerService()
+    loop = asyncio.get_running_loop()
+    timer_service.inject_dependencies(
+        time_entry_service=time_entry_service,
+        task_service=task_service,
+        async_scheduler=lambda fn: asyncio.run_coroutine_threadsafe(fn(), loop),
+    )
 
     # Register in registry for cross-service access
     registry.register(Services.TASK, task_service)
@@ -96,9 +103,14 @@ async def bootstrap(
         time_entry=time_entry_service,
         settings=settings_service,
         timer=timer_service,
+        daily_notes=DailyNoteService(),
     )
 
 
 async def shutdown() -> None:
-    """Clean up resources (close database connection)."""
+    """Drain timers and close storage."""
+    timer = registry.get(Services.TIMER)
+    if timer:
+        timer.cleanup()
+        await timer.wait_closed()
     await db.close()

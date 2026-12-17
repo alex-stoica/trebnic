@@ -213,15 +213,16 @@ class AssistantCommands:
             }, None
 
         if name == "get_tasks":
-            tasks = await self._api.get_tasks(
+            offset, limit = args.get("offset", 0), args.get("limit", 100)
+            tasks, total = await self._api.get_tasks_page(
+                offset=offset, limit=limit,
                 project_id=args.get("project_id", ...),
                 due_before=_parse_date(args.get("due_before")),
                 due_after=_parse_date(args.get("due_after")),
             )
             sums = [_task_summary(tk) for tk in tasks]
-            offset, limit = args.get("offset", 0), args.get("limit", 100)
-            return {"tasks": sums[offset:offset + limit], "count": len(sums), "device_time": datetime.now().astimezone().isoformat(),
-                    "next_offset": offset + limit if offset + limit < len(sums) else None}, None
+            return {"tasks": sums, "count": total, "device_time": datetime.now().astimezone().isoformat(),
+                    "next_offset": offset + limit if offset + limit < total else None}, None
 
         if name == "get_done_tasks":
             tasks = await self._api.get_done_tasks(
@@ -364,6 +365,7 @@ class AssistantCommands:
             )
 
         if name == "get_stats":
+            await self._api._svc.task.ensure_history()
             days = args.get("days", 7)
             time_entries = await db.load_time_entries()
 

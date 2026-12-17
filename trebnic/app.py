@@ -119,10 +119,15 @@ class TrebnicApp:
         await self.note_editor_view.flush_draft()
 
     async def _on_app_lifecycle_state_change(self, e: ft.AppLifecycleStateChangeEvent) -> None:
-        """Flush notes on suspension and refresh timers on resume."""
+        """Flush notes on suspend, sync timers on resume."""
+        ft.context.disable_auto_update()
         if e.state in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
             if self.timer_svc.running:
                 event_bus.emit(AppEvent.TIMER_SYNC)
+            if e.state == ft.AppLifecycleState.RESUME and self.state.notifications_enabled:
+                allowed = await notification_service.check_exact_access(reschedule=True)
+                if self.state.current_page == PageType.PROFILE:
+                    self.profile_page.show_alarm_access(allowed)
             notification_service.request_reschedule_if_stale("app_resume")
             await self.chatgpt_bridge.resume()
         elif e.state in (ft.AppLifecycleState.INACTIVE, ft.AppLifecycleState.HIDE,
@@ -193,11 +198,13 @@ class TrebnicApp:
     def _on_refresh_ui(self, data: Any) -> None:
         """Handle UI refresh events."""
         async def _refresh() -> None:
-            if self.state.selected_nav != NavItem.CALENDAR or self.state.current_page != PageType.TASKS:
+            if self.state.history_loaded and (
+                self.state.selected_nav != NavItem.CALENDAR or self.state.current_page != PageType.TASKS
+            ):
                 await self.service.refresh_state_tasks()
             if self.state.selected_nav == NavItem.CALENDAR:
                 await self.update_content()
-            else:
+            elif self.state.current_page == PageType.TASKS:
                 await self.tasks_view._refresh_async()
 
         self.page.run_task(_refresh)
@@ -217,7 +224,6 @@ class TrebnicApp:
         self._translate_controls()
         self.rebuild_sidebar()
         self.nav_manager.navigate_to(PageType.TASKS)
-        self.tasks_view.refresh()
 
     def _on_project_or_task_changed(self, data: Any) -> None:
         """Handle project color changes or task postponements - refresh calendar/stats if visible."""
@@ -284,8 +290,7 @@ class TrebnicApp:
                 if notification_service._is_app_locked():
                     self.snack.show(t("notif_unlock_first"), COLORS["danger"])
                     raise RuntimeError("Notification requires unlock")
-                await self.service.refresh_state_tasks()
-                book = self.state.get_task_by_id(task_id, pending_only=True)
+                book = await self.service.load_task(task_id, pending_only=True)
                 if book and book.reading_since:
                     if action_id == "reading_start":
                         await start_timer(book)
@@ -295,11 +300,8 @@ class TrebnicApp:
             return
 
         if action_id == "open_unassigned" or payload.get("kind") == "unassigned_review":
-            async def open_unassigned():
-                self.nav_manager.select_nav(NavItem.UNASSIGNED)
-                await self.tasks_view._refresh_async()
-                await notification_service.reschedule_digests()
-            await open_unassigned()
+            self.nav_manager.select_nav(NavItem.UNASSIGNED)
+            await notification_service.reschedule_digests()
             return
 
         if action_id in {"task_complete_with_time", "task_cancel"}:
@@ -308,8 +310,7 @@ class TrebnicApp:
                 if notification_service._is_app_locked():
                     self.snack.show(t("notif_unlock_first"), COLORS["danger"])
                     raise RuntimeError("Notification requires unlock")
-                await self.service.refresh_state_tasks()
-                task = self.state.get_task_by_id(task_id, pending_only=True)
+                task = await self.service.load_task(task_id, pending_only=True)
                 if task is not None:
                     event_bus.emit(
                         AppEvent.TASK_COMPLETE_WITH_TIME_REQUESTED
@@ -348,12 +349,11 @@ class TrebnicApp:
                 return
 
             async def _start_task() -> None:
-                await self.service.refresh_state_tasks()
                 self.nav_manager.navigate_to(PageType.TASKS)
                 if notification_service._is_app_locked():
                     self.snack.show(t("notif_unlock_first"), COLORS["danger"])
                     raise RuntimeError("Notification requires unlock")
-                task = self.state.get_task_by_id(task_id, pending_only=True)
+                task = await self.service.load_task(task_id, pending_only=True)
                 if task is not None:
                     await start_timer(task)
 
@@ -365,7 +365,7 @@ class TrebnicApp:
                 self.nav_manager.navigate_to(PageType.TASKS)
                 return
             self.nav_manager.navigate_to(PageType.TASKS)
-            task = self.state.get_task_by_id(task_id)
+            task = await self.service.load_task(task_id)
             if task is not None:
                 event_bus.emit(AppEvent.TASK_STATS_REQUESTED, task)
             return
@@ -375,7 +375,7 @@ class TrebnicApp:
             return
 
         self.nav_manager.navigate_to(PageType.TASKS)
-        task = self.state.get_task_by_id(task_id)
+        task = await self.service.load_task(task_id)
         if task is not None:
             event_bus.emit(AppEvent.TASK_STATS_REQUESTED, task)
 
@@ -408,9 +408,18 @@ class TrebnicApp:
         if self.state.current_page != PageType.NOTE_EDITOR:
             self.state.editing_note_date = None
 
+        if self.state.current_page in (PageType.PROFILE, PageType.TIME_ENTRIES, PageType.CHAT):
+            await self.service.ensure_history()
+
+        if self.state.current_page != PageType.TASKS or self.state.selected_nav == NavItem.CALENDAR:
+            self.tasks_view.release()
+
         if self.state.current_page == PageType.CHAT:
             self.page_content.content = self.chat_view.build()
         elif self.state.current_page == PageType.PROFILE:
+            await notification_service.check_exact_access(reschedule=True)
+            if self.state.current_page != PageType.PROFILE:
+                return
             self.page_content.content = self.profile_page.build()
         elif self.state.current_page == PageType.HELP:
             self.page_content.content = self.help_page.build()
@@ -431,6 +440,8 @@ class TrebnicApp:
             self.notes_view.refresh()
         else:
             self.page_content.content = self.tasks_view.build()
+            await self.tasks_view._refresh_async()
+            return
 
         # Keep one bounded scroll viewport per page. The former scrolling outer
         # Column gave its children infinite height and swallowed long histories.
@@ -440,11 +451,17 @@ class TrebnicApp:
         self.page.update()
 
     async def _refresh_state_and_build_calendar(self) -> None:
-        """Refresh state.tasks from DB and build calendar view."""
-        await self.service.refresh_state_tasks()
+        """Load the visible window."""
+        request = self._calendar_request = object()
         start, end = self.calendar_view.get_visible_range()
+        window = await self.service.get_calendar_tasks(start, end)
+        if self._calendar_request is not request:
+            return
         await self.calendar_view._load_note_dates(start, end)
-        self.page_content.content = self.calendar_view.build()
+        if (self._calendar_request is request and self.state.current_page == PageType.TASKS
+                and self.state.selected_nav == NavItem.CALENDAR
+                and self.calendar_view.get_visible_range() == (start, end)):
+            self.page_content.content = self.calendar_view.build(window)
 
     def _on_profile_click(self, e: ft.ControlEvent) -> None:
         """Handle profile menu item click."""
@@ -524,8 +541,9 @@ class TrebnicApp:
         """Handle add project button click."""
         self.project_dialogs.open()
 
-    def _on_log_time_click(self, e: ft.ControlEvent) -> None:
+    async def _on_log_time_click(self, e: ft.ControlEvent) -> None:
         """Global 'Log time': pick a task, then open the manual entry editor for it."""
+        await self.service.ensure_history()
         self.task_dialogs.log_time(
             lambda task: self.time_entries_view.open_entry_editor(task_id=task.id)
         )
@@ -658,7 +676,7 @@ class TrebnicApp:
     def _build_drawer_and_sidebar(self) -> None:
         """Build the navigation drawer and sidebar."""
         self.drawer = ft.NavigationDrawer(
-            bgcolor=COLORS["sidebar"], controls=[]
+            bgcolor=COLORS["sidebar"], controls=[], on_dismiss=ft.context.disable_auto_update,
         )
         self.page.drawer = self.drawer
 
@@ -736,7 +754,6 @@ class TrebnicApp:
             nav_content=self.nav_content,
             settings_menu=self.settings_menu,
             on_content_update=self.update_content,
-            on_refresh=self.tasks_view.refresh,
             get_settings_items=self._get_settings_items,
         )
 
@@ -750,6 +767,7 @@ class TrebnicApp:
         )
 
         self.page.on_resize = self._handle_resize
+        self.page.on_media_change = ft.context.disable_auto_update
         self._apply_responsive_layout()
         self.page.add(
             ft.SafeArea(
@@ -758,7 +776,6 @@ class TrebnicApp:
             )
         )
         self.page.run_task(self.update_content)
-        self.tasks_view.refresh()
 
     def _show_pending_errors(self) -> None:
         """Show any pending errors that occurred during initialization."""
@@ -775,9 +792,15 @@ class TrebnicApp:
         self.tasks_view.set_mobile(is_mobile)
 
     def _handle_resize(self, e: Optional[ft.ControlEvent] = None) -> None:
+        if ((self.page.width or 800) < MOBILE_BREAKPOINT) == self.state.is_mobile:
+            ft.context.disable_auto_update()
+            return
         self._apply_responsive_layout()
-        self.tasks_view.refresh()
-        self.page.update()
+        if self.state.current_page == PageType.TASKS and self.state.selected_nav == NavItem.CALENDAR:
+            self._on_calendar_update()
+            ft.context.disable_auto_update()
+        else:
+            self.page.update()
 
 
 async def create_app(page: ft.Page) -> TrebnicApp:

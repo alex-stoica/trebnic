@@ -141,9 +141,9 @@ class CalendarView:
         )
 
     def _create_day_column(
-        self, d: date, today: date, is_mobile: bool = False,
+        self, d: date, today: date, is_mobile: bool = False, window: Optional[dict] = None,
     ) -> ft.Container:
-        pending, done = self._get_tasks_for_date(d)
+        pending, done = self._get_tasks_for_date(d) if window is None else window.get(d, ([], []))
         has_note = d in self._note_dates
 
         is_today = d == today
@@ -233,18 +233,23 @@ class CalendarView:
         """Navigate forward or backward by one window (7 days on desktop, 4 on mobile)."""
         self.state.calendar_offset += delta
         if self.on_update:
+            ft.context.disable_auto_update()
             self.on_update()
 
     async def _load_note_dates(self, start: date, end: date) -> None:
         """Load which dates have daily notes for the visible range."""
+        request = self._notes_request = object()
         try:
-            self._note_dates = await self._daily_notes_svc.get_dates_with_notes(start, end)
+            dates = await self._daily_notes_svc.get_dates_with_notes(start, end)
         except DatabaseError:
             logger.exception("Failed to load note dates for %s - %s", start, end)
-            self._note_dates = set()
-            self._snack.show(t("notes_load_failed"), COLORS["danger"])
+            dates = set()
+            if self._notes_request is request:
+                self._snack.show(t("notes_load_failed"), COLORS["danger"])
+        if self._notes_request is request:
+            self._note_dates = dates
 
-    def build(self) -> ft.Column:
+    def build(self, window: Optional[dict] = None) -> ft.Column:
         today = date.today()
         is_mobile = self.state.is_mobile
         start, end = self.get_visible_range()
@@ -284,7 +289,7 @@ class CalendarView:
             spacing=SPACING_SM,
         )
 
-        day_columns = [self._create_day_column(d, today, is_mobile) for d in days]
+        day_columns = [self._create_day_column(d, today, is_mobile, window) for d in days]
 
         calendar_row = ft.Row(
             day_columns,

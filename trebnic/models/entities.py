@@ -304,6 +304,7 @@ class AppState:
     quiet_hours_enabled: bool = True
     quiet_hours_start: time = time(22)
     quiet_hours_end: time = time(7)
+    history_loaded: bool = True
 
     def get_project_by_id(self, project_id: Optional[str]) -> Optional[Project]: 
         if project_id is None:

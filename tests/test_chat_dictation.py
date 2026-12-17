@@ -92,3 +92,20 @@ async def test_switching_fields_cancels_the_previous_session(chat):
     chat.emit("text", final=True)
     assert other.value == "Note text"
     assert chat.voice.field is None
+
+
+async def test_reopening_chat_discards_pending_reply(chat):
+    pending = asyncio.get_running_loop().create_future()
+    chat.claude_service.chat = lambda *_: pending
+    chat._input_field.value = "old"
+    chat._add_bubble = Mock()
+    chat._set_loading = Mock()
+    sending = asyncio.create_task(chat._on_send())
+    await asyncio.sleep(0)
+    assert chat._messages
+    chat.build()
+    pending.set_result(("old reply", []))
+    await sending
+    assert not chat._messages
+    chat._add_bubble.assert_called_once()
+    chat._set_loading.assert_called_once_with(True)

@@ -27,8 +27,8 @@ def app(services):
     notes = DailyNoteService()
     editor = NoteEditorView(page, state, notes, Mock(), nav.navigate_to)
     app = SimpleNamespace(page=page, state=state, nav_manager=nav, page_content=ft.Container(),
-                          notes_view=Mock(), profile_page=Mock(), note_editor_view=editor,
-                          notes=notes, pending=pending)
+                          notes_view=Mock(), profile_page=Mock(), note_editor_view=editor, tasks_view=Mock(),
+                          notes=notes, pending=pending, service=services.task)
     app.notes_view.build.return_value = ft.Column()
     app.profile_page.build.return_value = ft.Column()
     nav._on_content_update = partial(TrebnicApp.update_content, app)
@@ -434,7 +434,6 @@ async def test_old_field_events_cannot_overwrite_import_or_reopened_note(app):
     field = await open_note(app, day)
     field.value = "Old draft"
     app._translate_controls = app.rebuild_sidebar = Mock()
-    app.tasks_view = Mock()
     TrebnicApp._on_data_reset(app, None)
     await app.notes.save_note(day, "Imported")
     current = await open_note(app, day)

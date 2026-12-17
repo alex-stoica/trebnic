@@ -994,6 +994,7 @@ class AuthService:
             )
         if self._config is not config:
             return False
+        db.remove_migration_backups()
         crypto.set_key(key)
         self._state = AuthState.UNLOCKED
         if migration != STORAGE_COMPACTED:

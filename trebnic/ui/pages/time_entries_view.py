@@ -771,6 +771,8 @@ class TimeEntriesView:
         else:
             entries = []
 
+        if task_id != self.state.viewing_task_id:
+            return
         self._update_entries_display(entries, task)
         self.page.update()
 
@@ -818,6 +820,7 @@ class TimeEntriesView:
                 )
             )
         else: 
+            entries = sorted(entries, key=lambda e: e.start_time)
             gaps = self._calculate_gaps(entries) 
             self._entries_container.controls.append(
                 self._build_stats_summary(entries, gaps)

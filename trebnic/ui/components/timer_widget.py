@@ -7,7 +7,7 @@ from i18n import t
 from ui.helpers import format_timer_display
 
 
-class TimerWidget(ft.Container):
+class TimerWidget(ft.Stack):
     def __init__(self, on_stop: Callable[[ft.ControlEvent], None]) -> None:
         self.display = ft.Text("00:00", size=22, weight=ft.FontWeight.W_600, color="#F8FAFC")
         self.task_text = ft.Text("", size=10, color=COLORS["white"],
@@ -43,7 +43,7 @@ class TimerWidget(ft.Container):
             left=0, top=0, right=0, bottom=0,
         )
         super().__init__(
-            content=ft.Stack([self.movable], expand=True),
+            controls=[self.movable],
             left=0, top=0, right=0, bottom=0, visible=False,
         )
 

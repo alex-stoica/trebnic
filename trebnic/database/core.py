@@ -5,7 +5,7 @@ import sqlite3
 import logging
 import threading
 from calendar import monthrange
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import date, datetime, timedelta
 from typing import Optional, Any, AsyncIterator
 
@@ -99,11 +99,26 @@ class DatabaseCore:
         """Close storage safely."""
         async with await self._get_lock():
             conn, self._conn = self._conn, None
+            self._initialized = False
             if conn is not None:
                 try:
                     await conn.close()
                 except (sqlite3.Error, OSError) as e:
                     logger.warning(f"Error closing database connection: {e}")
+
+    @staticmethod
+    def remove_migration_backups():
+        path = _pkg.DB_PATH
+        if str(path) == ":memory:":
+            return
+        try:
+            for name in ("trebnic-before-reminders.db", "trebnic-before-points.db"):
+                if path == path.with_name(name):
+                    continue
+                for suffix in ("-wal", "-shm", "-journal", ""):
+                    path.with_name(name + suffix).unlink(missing_ok=True)
+        except OSError as exc:
+            raise DatabaseError("Cannot remove migration backup") from exc
 
     async def _get_init_lock(self) -> asyncio.Lock:
         """Get or create the async lock for init serialization."""
@@ -126,13 +141,13 @@ class DatabaseCore:
                 if existing_columns and "reminder_time" not in existing_columns and str(_pkg.DB_PATH) != ":memory:":
                     backup_path = _pkg.DB_PATH.with_name("trebnic-before-reminders.db")
                     if not backup_path.exists():
-                        with sqlite3.connect(backup_path) as backup:
+                        with closing(sqlite3.connect(backup_path)) as backup:
                             await conn.backup(backup)
                 await self._init_schema(conn)
                 if existing_columns and "postponements" not in existing_columns and str(_pkg.DB_PATH) != ":memory:":
                     backup_path = _pkg.DB_PATH.with_name("trebnic-before-points.db")
                     if not backup_path.exists():
-                        with sqlite3.connect(backup_path) as backup:
+                        with closing(sqlite3.connect(backup_path)) as backup:
                             await conn.backup(backup)
                 await self._migrate_schema(conn)
                 async with conn.execute("SELECT value FROM settings WHERE key=?", (DATA_GENERATION_SETTING,)) as cur:
@@ -215,6 +230,8 @@ class DatabaseCore:
                 await conn.execute("ALTER TABLE tasks ADD COLUMN created_at TEXT")
             if "series_id" not in cols:
                 await conn.execute("ALTER TABLE tasks ADD COLUMN series_id TEXT")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_missing_series ON tasks(id) "
+                               "WHERE recurrent=1 AND series_id IS NULL")
             await conn.execute("UPDATE tasks SET series_id=lower(hex(randomblob(16))) "
                                "WHERE recurrent=1 AND series_id IS NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_series_due "
@@ -304,6 +321,9 @@ class DatabaseCore:
                 "CREATE INDEX IF NOT EXISTS idx_time_entries_task_end "
                 "ON time_entries(task_id, end_time)"
             )
+
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_open_timer ON time_entries(start_time) "
+                               "WHERE end_time IS NULL")
 
             if "daily_notes" not in tables:
                 await conn.execute("""

@@ -156,6 +156,10 @@ async def test_rebuild_while_asleep_preserves_deferred_alarms(services, svc, bri
     await api.add_task("Tomorrow", due_date=now.date() + timedelta(days=1))
     await api.add_task("Nudge", due_date=now.date())
     monkeypatch.setattr(db, "get_reading_suggestion", AsyncMock(return_value=(task.id, "Book", now)))
+    bridge.side_effect = lambda method_name, **kwargs: {
+        "can_schedule_exact_notifications": "true", "get_pending_notifications": "[]",
+        "get_active_notifications": "[]",
+    }.get(method_name, "ok")
     await svc.reschedule_digests()
     alarms = [c.kwargs["arguments"] for c in bridge.call_args_list if c.kwargs["method_name"] == "schedule_notification"]
     wake = datetime.combine(now.date(), state.quiet_hours_end)

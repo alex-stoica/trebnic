@@ -128,7 +128,8 @@ async def apply_task_action(action, payload, *, live, foreground=False):
             current = service.state.get_task_by_id(task_id)
             if current is not None:
                 service._sync_task(current, task)
-            await service.refresh_state_tasks()
+            if service.state.history_loaded:
+                await service.refresh_state_tasks()
             updated = Task.from_dict(task)
             if result == "done":
                 event_bus.emit(AppEvent.TASK_COMPLETED, updated)
@@ -203,7 +204,7 @@ async def _rebuild_alarms(event):
     from services.notification_service import NotificationBackend, NotificationService
 
     async with schedule_lock(), background_scheduler(event) as native:
-        state = await TaskService.load_state_async()
+        state = await TaskService.load_state_async(include_tasks=False)
         protected = await db.get_setting("encryption_enabled", False)
         service = NotificationService()
         service._backend = NotificationBackend.FLET_EXTENSION

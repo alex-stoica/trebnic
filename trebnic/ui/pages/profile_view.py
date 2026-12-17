@@ -74,6 +74,7 @@ class ProfilePage:
         self.snack = snack
         self.navigate = navigate
         self._color_scheme_lock = asyncio.Lock()
+        self._alarm_status = None
         self._avatar_path: Optional[str] = None
         self._avatar_icon: Optional[ft.Icon] = None
         self._avatar_image: Optional[ft.Image] = None
@@ -346,6 +347,19 @@ class ProfilePage:
             ),
         )
 
+    def show_alarm_access(self, allowed: Optional[bool]) -> None:
+        if self._alarm_status is None:
+            return
+        status, button = self._alarm_status.controls
+        status.value = t("alarm_unknown" if allowed is None else "alarm_exact" if allowed else "alarm_approximate")
+        button.visible = allowed is not True
+        if self._alarm_status.parent is not None:
+            self._alarm_status.update()
+
+    async def _request_alarm_access(self, e):
+        await notification_service.request_exact_alarm_permission()
+        self.show_alarm_access(notification_service.exact_access)
+
     def _build_preferences_section(self) -> ft.Container:
         """Persist preferences when they change."""
         switches = []
@@ -520,6 +534,13 @@ class ProfilePage:
                 on_click=on_send_overdue_now,
             ),
         ]
+        if notification_service.backend == NotificationBackend.FLET_EXTENSION:
+            self._alarm_status = ft.Column([
+                ft.Text(size=FONT_SIZE_LG),
+                ft.TextButton(t("alarm_access"), icon=ft.Icons.ALARM, on_click=self._request_alarm_access),
+            ], spacing=SPACING_SM)
+            self.show_alarm_access(notification_service.exact_access)
+            notification_sub_controls.controls.insert(0, self._alarm_status)
         notification_sub_controls.visible = self.state.notifications_enabled
 
         def reset_defaults(e: ft.ControlEvent) -> None:

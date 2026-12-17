@@ -1,5 +1,5 @@
 from datetime import datetime, time, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -72,8 +72,9 @@ async def test_sparse_inventory_and_partial_failure(alarms, failure):
     alarms._schedule_extension_notification = AsyncMock(side_effect=[failure, True])
 
     async def plan(state):
-        await alarms._plan_alarm(9000)
-        await alarms._plan_alarm(9001)
+        when = datetime.now() + timedelta(days=1)
+        await alarms._plan_alarm(9000, scheduled_time=when)
+        await alarms._plan_alarm(9001, scheduled_time=when)
 
     alarms._schedule_android_digests = plan
     assert not await alarms._schedule_all_digests()
@@ -274,3 +275,83 @@ async def test_fired_event_requires_success(alarms, delivered, monkeypatch):
                                          {"task_id": 5, "ntype": "immediate", "payload": None})
         else:
             emit.assert_not_called()
+
+
+async def test_reuse_requires_unchanged_plan_and_pending_payload(alarms):
+    native = alarms._flet_notifications
+    native.schedule_notification.return_value = "ok"
+    when = datetime.now() + timedelta(days=1)
+
+    async def schedule(state):
+        await alarms._plan_alarm(9000, "Title", "Body", when, None)
+
+    alarms._schedule_android_digests = schedule
+    assert await alarms._schedule_all_digests()
+    pending = {"id": 9000, "payload": native.schedule_notification.call_args.kwargs["payload"]}
+    native.get_pending_notifications.return_value = [pending]
+    assert await alarms._schedule_all_digests()
+    assert native.schedule_notification.await_count == 1
+    when += timedelta(minutes=5)
+    assert await alarms._schedule_all_digests()
+    assert native.schedule_notification.await_count == 2
+    assert await alarms._schedule_all_digests()
+    assert native.schedule_notification.await_count == 3
+    native.get_pending_notifications.return_value = []
+    native.get_active_notifications.return_value = [{"id": 9000}]
+    assert await alarms._schedule_all_digests()
+    assert native.schedule_notification.await_count == 4
+
+
+async def test_custom_alarm_access_change_upgrades_and_downgrades(alarms):
+    native = alarms._flet_notifications
+    alarms._page = Mock()
+    alarms.request_reschedule = Mock()
+    state = alarms._get_state()
+    state.quiet_hours_enabled = False
+    task = Task("Personal", 0, 60, None, datetime.now().date() + timedelta(days=1),
+                id=1, reminder_time="15:00")
+    alarms._custom_reminder_tasks = AsyncMock(return_value=[task])
+    alarms._schedule_extension_notification = AsyncMock(return_value=True)
+    native.can_schedule_exact_notifications.return_value = False
+    await alarms._schedule_custom_reminders(state)
+    assert alarms._schedule_extension_notification.call_args.kwargs["schedule_mode"] == "inexact_allow_while_idle"
+    native.request_exact_alarm_permission.assert_not_awaited()
+    native.can_schedule_exact_notifications.side_effect = [False, True, True, True, False]
+    await alarms.request_exact_alarm_permission()
+    native.request_exact_alarm_permission.assert_awaited_once()
+    await alarms._schedule_custom_reminders(state)
+    assert alarms._schedule_extension_notification.call_args.kwargs["schedule_mode"] == "exact_allow_while_idle"
+    await alarms.check_exact_access(reschedule=True)
+    alarms.request_reschedule.assert_called_once_with("alarm_access", urgent=True)
+    await alarms.check_exact_access(reschedule=True)
+    assert alarms.request_reschedule.call_count == 2 and alarms.exact_access is False
+
+
+async def test_alarm_budget_prioritizes_nearest_across_sources(alarms, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2030, 1, 1, 10)
+
+    monkeypatch.setattr("services.notification_service.datetime", Clock)
+    tasks = [Task(str(i), 0, 0, None, None, id=i+1, reminder_time=f"12:{i:02}",
+                  reminder_weekdays=list(range(7))) for i in range(15)]
+    alarms._custom_reminder_tasks = AsyncMock(return_value=tasks)
+    alarms.check_exact_access = AsyncMock(return_value=True)
+    scheduled = []
+
+    async def schedule(notification_id, title, body, scheduled_time, task_id, **kwargs):
+        scheduled.append(scheduled_time)
+        return True
+
+    async def plan(state):
+        await alarms._schedule_custom_reminders(state)
+        await alarms._plan_alarm(9000, "title", "body", Clock(2030, 1, 1, 11), None)
+
+    alarms._schedule_extension_notification = schedule
+    alarms._schedule_android_digests = plan
+    assert await alarms._schedule_all_digests()
+    assert alarms._deferred_alarms == 121
+    assert len(scheduled) == 420 and scheduled == sorted(scheduled)
+    assert scheduled[0].hour == 11 and scheduled[15] == Clock(2030, 1, 1, 12, 14)
+    assert len(await db.get_setting("custom_reminder_alarm_ids")) == 419

@@ -83,6 +83,35 @@ def test_typing_keeps_input_row_full_width(view):
     view._on_change(None)
     assert view._capture_options.visible
     assert view.details_btn in view._quick_chips.controls
+    view.task_input.value += " text"
+    view._on_change(None)
+    view.page.update.assert_called_once_with(view._capture_options)
+    view.task_input.value = " "
+    view._on_change(None)
+    assert not view._capture_options.visible and view.page.update.call_count == 2
+
+
+async def test_scroll_appends_once_per_extent_and_releases_rows(view):
+    today = date.today()
+    tasks = [Task(str(i), 0, 0, None, today, id=i) for i in range(view._BATCH * 2)]
+    tasks[0].due_date -= timedelta(days=1)
+    view.service.get_filtered_tasks.return_value = (tasks, [Task("Done", 0, 0, None, today)])
+    await view._refresh_async()
+    assert len(view.overdue_list.controls) == 1
+    assert len(view.task_list.controls) == view._BATCH - 1
+    first = view.task_list.controls[0]
+    event = Mock(control=view._viewport, extent_after=30, viewport_dimension=600, max_scroll_extent=900)
+    await view._on_scroll(event)
+    await view._on_scroll(event)
+    assert view.task_list.controls[0] is first
+    assert [row.data for row in view.task_list.controls] == list(range(1, len(tasks)))
+    assert not view._done_section.visible
+    event.max_scroll_extent += 1000
+    await view._on_scroll(event)
+    assert view._done_section.visible and len(view.done_list.controls) == 1
+    view.release()
+    await view._on_scroll(event)
+    assert not any(group.controls for group in (view.overdue_list, view.task_list, view.done_list))
 
 
 async def test_empty_done_section_is_hidden_and_filter_can_be_cleared(view):
@@ -126,7 +155,7 @@ def test_mobile_task_keeps_direct_play_and_project_assignment(view):
 def test_stop_is_an_explicit_button_and_short_time_is_visible():
     handler = Mock()
     widget = TimerWidget(handler)
-    assert widget.on_click is None
+    assert isinstance(widget, ft.Stack) and widget.controls == [widget.movable]
     assert widget.stop_button.on_click is handler
     assert widget.stop_button.icon == ft.Icons.STOP
     assert TimeFormatter.seconds_to_display(20) == "20 s"

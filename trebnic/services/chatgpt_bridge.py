@@ -196,10 +196,12 @@ class ChatGPTBridge:
             try:
                 self._remove_legacy()
                 await self._storage.remove(self._key)
+                if await self._storage.get(self._key) is not None:
+                    raise BridgeError("bridge_storage_error")
+            finally:
                 self.enabled = False
                 self.token = ""
                 self._loaded = True
-            finally:
                 await self._halt()
 
     async def close(self):

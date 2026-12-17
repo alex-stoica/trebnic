@@ -846,3 +846,86 @@ async def test_export_and_restore_over_ten_thousand_notes(api):
     assert len(snapshot["daily_notes"]) == 10001
     await api.import_data(snapshot)
     assert (await api.export_data())["daily_notes"] == snapshot["daily_notes"]
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_atomic_completion_retry(api, services, monkeypatch, running):
+    import asyncio
+
+    task = await api.add_task("retry")
+    if running:
+        services.timer.inject_dependencies(
+            time_entry_service=services.time_entry, task_service=services.task,
+            async_scheduler=lambda fn: asyncio.create_task(fn()),
+        )
+        assert services.timer.start(task)
+
+    async def fail(*args):
+        raise DatabaseError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_finish_occurrence", fail)
+        with pytest.raises(DatabaseError):
+            await api.complete_task(task, 900)
+    assert task.spent_seconds == (await db.load_task_by_id(task.id))["spent_seconds"] == 0
+    assert services.timer.running == running
+    await api.complete_task(task, 900)
+    await services.timer.wait_closed()
+    assert not services.timer.running
+    assert 900 <= task.spent_seconds < 910
+    assert (await db.load_task_by_id(task.id))["spent_seconds"] == task.spent_seconds
+
+
+async def test_invalid_backdated_work_creates_nothing(api):
+    for seconds, end in [(0, None), (600, datetime.now() + timedelta(days=1))]:
+        with pytest.raises(ValueError):
+            await api.add_completed_task("invalid", seconds, completed_at=end)
+    assert not any(row["title"] == "invalid" for row in await db.load_tasks())
+
+
+async def test_series_requires_anchor_and_valid_frequency(api):
+    from services.recurrence import RecurrenceRule
+
+    task = await api.add_task("series", due_date=date.today(),
+                              recurrence=RecurrenceRule(RecurrenceFrequency.WEEKS))
+    with pytest.raises(ValueError):
+        await api.set_due_date(task, None)
+    data = await api.export_data()
+    next(t for t in data["tasks"] if t["id"] == task.id)["recurrence_frequency"] = "years"
+    with pytest.raises((ValueError, DatabaseError)):
+        await api.import_data(data)
+    successor = await api.complete_task(task)
+    assert successor.due_date == task.due_date + timedelta(days=7)
+
+
+async def test_pending_page_reads_only_requested_rows(api, monkeypatch):
+    import database.tasks as storage
+    from unittest.mock import Mock
+
+    for i in range(5):
+        await api.add_task(str(i), due_date=date.today())
+    filters = dict(project_id=None, due_before=date.today(), due_after=date.today())
+    expected = await api.get_tasks(**filters)
+    read = Mock(wraps=storage._deserialize_task_row)
+    monkeypatch.setattr(storage, "_deserialize_task_row", read)
+    for offset in (2, 4, 10):
+        page, count = await api.get_tasks_page(offset=offset, limit=2, **filters)
+        assert count == len(expected)
+        assert [t.id for t in page] == [t.id for t in expected[offset:offset+2]]
+    assert read.call_count == 3
+
+
+async def test_bootstrap_twice_with_different_files(services, tmp_path, monkeypatch):
+    import database
+    from core import bootstrap, shutdown
+
+    await db.close()
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "first.db")
+    first = await bootstrap(register_crypto=False)
+    api = TrebnicAPI(first)
+    await api.save_daily_note(date.today(), "first")
+    assert first.timer.start(await api.add_task("task"))
+    await shutdown()
+    second = await bootstrap(tmp_path / "second.db", register_crypto=False)
+    assert not await TrebnicAPI(second).get_recent_notes()
+    await shutdown()

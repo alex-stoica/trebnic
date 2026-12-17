@@ -86,8 +86,8 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "factory_reset_title": {"en": "⚠️ Factory Reset", "ro": "⚠️ Resetare totală"},
     "cannot_be_undone": {"en": "This action cannot be undone!", "ro": "Această acțiune nu poate fi anulată!"},
     "all_data_deleted": {
-        "en": "All your tasks, projects, and settings will be permanently deleted.",
-        "ro": "Toate treburile, proiectele și setările tale vor fi șterse permanent.",
+        "en": "Permanently erase local data and migration copies and disconnect ChatGPT.",
+        "ro": "Ștergi definitiv datele locale și copiile de migrare și deconectezi ChatGPT.",
     },
     "reset_everything": {"en": "Reset everything", "ro": "Resetează totul"},
     "all_data_reset": {"en": "All data has been reset", "ro": "Toate datele au fost resetate"},
@@ -300,9 +300,9 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         ),
     },
     "security_help_2": {
-        "en": "Your master password stays on your device. Trebnic stores only a verification hash. On supported devices, you can also unlock with a fingerprint or facial recognition.",
+        "en": "Your master password stays on your device. Trebnic stores only a verification hash.",
         "ro": (
-            "Parola principală rămâne pe dispozitiv. Trebnic păstrează doar o amprentă criptografică pentru verificare. Pe dispozitive compatibile poți debloca aplicația cu amprenta sau recunoașterea facială."
+            "Parola principală rămâne pe dispozitiv. Trebnic păstrează doar o amprentă criptografică pentru verificare."
         ),
     },
     "feedback_link": {
@@ -515,8 +515,8 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "ro": "Protejează-ți datele cu criptare",
     },
     "master_password_desc": {
-        "en": "Your master password encrypts all sensitive data. It's never stored - only you know it.",
-        "ro": "Parola principală protejează datele sensibile. Trebnic nu păstrează parola.",
+        "en": "Your password stays private. Encryption removes internal migration copies.",
+        "ro": "Criptarea șterge copiile interne de migrare. Parola nu se salvează.",
     },
     "password_forget_warning": {
         "en": "If you forget this password, your data cannot be recovered!",
@@ -629,6 +629,12 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "notification_retry": {"en": "Settings saved. Retrying notification update.", "ro": "Setări salvate. Reîncerc actualizarea notificărilor."},
     "test_notification_failed": {"en": "Notification delivery failed", "ro": "Trimiterea notificării a eșuat"},
     "notification_permission_denied": {"en": "Notification permission denied", "ro": "Accesul la notificări a fost refuzat."},
+    "alarm_exact": {"en": "Personal reminders use exact alarms.", "ro": "Reminderele personale folosesc alarme exacte."},
+    "alarm_approximate": {"en": "Android may delay personal reminders.", "ro": "Android poate întârzia reminderele personale."},
+    "alarm_access": {"en": "Allow exact alarms", "ro": "Permite alarme exacte"},
+    "alarm_unknown": {"en": "Could not check alarm access.", "ro": "Nu am putut verifica accesul la alarme."},
+    "alarm_saved": {"en": "Saved. Android may delay this reminder.", "ro": "Salvat. Android poate întârzia acest reminder."},
+    "alarm_disabled": {"en": "Saved. Enable notifications in Profile to get reminders.", "ro": "Salvat. Activează notificările în Profil pentru a primi remindere."},
     "notification_permission_granted": {"en": "Notifications enabled", "ro": "Notificări activate"},
     "task_reminder": {"en": "Task to do", "ro": "Treabă de făcut"},
     "unlock_to_see_details": {"en": "Unlock Trebnic to see details", "ro": "Deblochează Trebnic pentru detalii"},
@@ -991,7 +997,7 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "duration_hours": {"en": "{count} hrs", "ro": "{count} ore"},
     "load_data_error": {"en": "Could not load data: {error}", "ro": "Datele nu au putut fi încărcate: {error}"},
     "chat_incomplete": {"en": "Could not complete the request.", "ro": "Cererea nu a putut fi finalizată."},
-    "backup_export_hint": {"en": "Save a JSON backup of your Trebnic data.", "ro": "Salvează o copie a datelor Trebnic într-un fișier JSON."},
+    "backup_export_hint": {"en": "JSON retains encryption. Dates remain readable.", "ro": "JSON păstrează criptarea. Datele calendaristice rămân lizibile."},
     "backup_import_hint": {"en": "Choose a JSON backup to replace the data on this device.", "ro": "Alege o copie JSON pentru a înlocui datele de pe acest dispozitiv."},
     "backup_invalid": {"en": "Choose a Trebnic backup in JSON format.", "ro": "Alege o copie de siguranță Trebnic în format JSON."},
     "feedback_email_subject": {"en": "Trebnic feedback", "ro": "Feedback pentru Trebnic"},

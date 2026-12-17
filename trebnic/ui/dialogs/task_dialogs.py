@@ -394,10 +394,11 @@ class TaskDialogs:
             autofocus=True,
         )
 
-        def save(e: ft.ControlEvent) -> None:
+        async def save(e: ft.ControlEvent) -> None:
             name = field.value.strip()
             if not name:
                 return
+            await self.task_service.ensure_history()
             if self.task_service.task_name_exists(name, task):
                 error.value = t("task_name_exists")
                 error.visible = True
@@ -667,6 +668,8 @@ class TaskDialogs:
                 await self.time_entry_service.load_time_entries_for_task(task.id)
                 if task.id else []
             )
+            if task.id and not self.state.history_loaded:
+                await self.task_service.load_task(task.id)
             self._show_stats_dialog(task, time_entries)
 
         self.page.run_task(load_and_show)

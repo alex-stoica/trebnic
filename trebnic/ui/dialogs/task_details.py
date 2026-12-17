@@ -8,6 +8,7 @@ from database.helpers import TaskEditConflict
 from events import AppEvent, event_bus
 from i18n import format_date, format_number, format_points, t
 from services.crypto import LOCKED_PLACEHOLDER
+from services.notification_service import NotificationBackend, notification_service
 from ui.components.project_controls import project_dropdown
 from ui.formatters import TimeFormatter
 from ui.helpers import form_dropdown, picker_date
@@ -186,4 +187,13 @@ class TaskDetailsPanel:
         self.page.pop_dialog()
         event_bus.emit(AppEvent.TASK_UPDATED, self.task)
         event_bus.emit(AppEvent.REFRESH_UI)
+        if (self.task.reminder_time and not self.original.get("reminder_time")
+                and notification_service.backend == NotificationBackend.FLET_EXTENSION):
+            if not self.state.notifications_enabled:
+                self.snack.show(t("alarm_disabled"))
+                return
+            if await notification_service.check_exact_access() is False:
+                self.snack.show(t("alarm_saved"), action_label=t("alarm_access"),
+                                on_action=lambda: self.page.run_task(notification_service.request_exact_alarm_permission))
+                return
         self.snack.show(t("details_saved"))

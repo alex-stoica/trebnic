@@ -105,3 +105,16 @@ def test_completed_card_opens_full_sorted_history_and_masks_locked_titles(monkey
     assert [r.title.value for r in rows[1:-1]] == [str(i) for i in reversed(range(24))]
     assert rows[-1].title.value == "Old sample"
     assert i18n.t("missing_completion_date") in rows[-1].subtitle.value
+
+
+async def test_timeline_uses_chronological_sessions(services):
+    task = await services.task.add_task("work")
+    services.state.viewing_task_id = task.id
+    for hour in (9, 11):
+        start = datetime(2025, 1, 1, hour)
+        await services.time_entry.add_manual_entry(task.id, start, start + timedelta(hours=1))
+    view = TimeEntriesView(Mock(), services.state, services.task, services.time_entry, Mock(), Mock())
+    view._entries_container = ft.Column()
+    await view._refresh_async()
+    stats = view._entries_container.controls[0].content.controls
+    assert stats[2].content.controls[1].value == "67%"

@@ -60,6 +60,10 @@ class TasksView:
         self.snack = snack
         self._on_open_notes = on_open_notes
         self._refresh_generation = 0
+        self._groups = ()
+        self._selection = None
+        self._viewport = None
+        self._last_extent = None
         self.pending_details: Dict[str, Any] = {
             "estimated_minutes": 0,
             "due_date": _UNSET,
@@ -206,6 +210,7 @@ class TasksView:
             self.state.task_filter = TaskFilter.TODAY
         self._update_chip_styles()
         self._refresh_quick_labels()
+        ft.context.disable_auto_update()
         self.refresh()
 
     def _update_chip_styles(self) -> None:
@@ -237,7 +242,7 @@ class TasksView:
         due_date = self._resolved_due_date()
         draft = self.pending_details.copy()
         self.submit_btn.disabled = True
-        self.page.update()
+        self.page.update(self.submit_btn)
         try:
             task = await self.service.add_task(
                 title=title, project_id=project_id, due_date=due_date,
@@ -257,7 +262,8 @@ class TasksView:
                 self._refresh_quick_labels()
         finally:
             self.submit_btn.disabled = False
-            self.page.update()
+            if self._viewport is not None:
+                self.page.update(self.submit_btn, self.task_input, self._capture_options)
         event_bus.emit(AppEvent.TASK_CREATED, task)
         if due_date is None and self.state.selected_nav != NavItem.INBOX:
             self.snack.show(t("task_moved_to_draft"))
@@ -265,11 +271,14 @@ class TasksView:
 
     def _on_change(self, e: ft.ControlEvent) -> None:
         has_text = bool(self.task_input.value.strip())
+        if has_text == self.details_btn.visible:
+            ft.context.disable_auto_update()
+            return
         self.details_btn.visible = has_text
         if self._quick_chips is not None:
             self._quick_chips.visible = has_text
             self._capture_options.visible = has_text
-        self.page.update()
+            self.page.update(self._capture_options)
 
     # ── Inline quick chips (Due / Project) on the add bar ────────────────────
     def _resolved_due_date(self):
@@ -350,17 +359,16 @@ class TasksView:
         return ft.PopupMenuButton(content=chip, items=items, menu_position=ft.PopupMenuPosition.UNDER)
 
     def _build_quick_chips(self) -> ft.Row:
-        today = date.today()
         self._quick_due_text = ft.Text(self._quick_due_label(), size=FONT_SIZE_LG, color=COLORS["accent"])
         self._quick_project_text = ft.Text(self._quick_project_label(), size=FONT_SIZE_LG, color=COLORS["accent"])
 
         due_items = [
             create_option_item(ft.Icons.BLOCK, t("none_date"), lambda e: self._set_quick_due(None), as_popup=True),
-            create_option_item(ft.Icons.TODAY, t("today"), lambda e: self._set_quick_due(today), as_popup=True),
+            create_option_item(ft.Icons.TODAY, t("today"), lambda e: self._set_quick_due(date.today()), as_popup=True),
             create_option_item(ft.Icons.CALENDAR_TODAY, t("tomorrow"),
-                               lambda e: self._set_quick_due(today + timedelta(days=1)), as_popup=True),
+                               lambda e: self._set_quick_due(date.today() + timedelta(days=1)), as_popup=True),
             create_option_item(ft.Icons.DATE_RANGE, t("next_week"),
-                               lambda e: self._set_quick_due(today + timedelta(days=7)), as_popup=True),
+                               lambda e: self._set_quick_due(date.today() + timedelta(days=7)), as_popup=True),
             create_option_item(ft.Icons.CALENDAR_MONTH, t("custom_date"),
                                lambda e: self._set_quick_due("custom"), as_popup=True),
         ]
@@ -564,6 +572,8 @@ class TasksView:
 
     async def _refresh_async(self) -> None:
         """Apply only current results."""
+        if self._viewport is None:
+            return
         self._refresh_generation += 1
         generation = self._refresh_generation
         selection = (self.state.selected_nav, self.state.task_filter, frozenset(self.state.selected_projects))
@@ -577,10 +587,6 @@ class TasksView:
         # Update section label based on current navigation
         self._update_section_header()
 
-        # Update done section visibility
-        if self._done_section is not None:
-            self._done_section.visible = bool(done)
-
         # Partition overdue tasks only for TODAY filter
         is_today_view = (
             self.state.selected_nav == NavItem.TODAY
@@ -593,11 +599,10 @@ class TasksView:
             overdue_tasks = []
             today_tasks = pending
 
-        # Populate overdue section
-        self.overdue_list.controls.clear()
-        for task in overdue_tasks:
-            project = self.state.get_project_by_id(task.project_id)
-            self.overdue_list.controls.append(TaskTile(task, False, self.state, project).build())
+        limit = self._loaded_count() if self._selection == selection else 0
+        self._selection = selection
+        self._groups = ((self.overdue_list, overdue_tasks), (self.task_list, today_tasks), (self.done_list, done))
+        self._render_rows(max(limit, self._BATCH), reset=True)
 
         if self._overdue_section is not None:
             self._overdue_section.visible = len(overdue_tasks) > 0
@@ -605,21 +610,6 @@ class TasksView:
                 self._overdue_label.value = t("section_overdue_count").replace(
                     "{count}", str(len(overdue_tasks))
                 )
-
-        # Populate today/main task list
-        self.task_list.controls.clear()
-        for task in today_tasks:
-            project = self.state.get_project_by_id(task.project_id)
-            tile_container = ft.Container(
-                content=TaskTile(task, False, self.state, project).build(),
-                data=task.id,
-            )
-            self.task_list.controls.append(tile_container)
-
-        self.done_list.controls.clear()
-        for task in done:
-            project = self.state.get_project_by_id(task.project_id)
-            self.done_list.controls.append(TaskTile(task, True, self.state, project).build())
 
         # Show empty state when there are no pending tasks in any view
         show_empty = len(pending) == 0
@@ -633,16 +623,65 @@ class TasksView:
             self._empty_title.value = title
             self._empty_subtitle.value = subtitle
 
-        is_today = (
-            self.state.selected_nav == NavItem.TODAY
-            and self.state.task_filter == TaskFilter.TODAY
-        )
-        self._note_card.visible = show_empty and is_today
+        self._note_card.visible = show_empty and is_today_view
 
         self.page.update()
 
+    _BATCH = 20
+
+    def _loaded_count(self) -> int:
+        return sum(len(group.controls) for group, _ in self._groups)
+
+    def _render_rows(self, limit: int, *, reset: bool = False) -> None:
+        if reset:
+            self._last_extent = None
+        for group, tasks in self._groups:
+            if reset:
+                group.controls.clear()
+            for task in tasks[len(group.controls):limit]:
+                project = self.state.get_project_by_id(task.project_id)
+                tile = TaskTile(task, group is self.done_list, self.state, project).build()
+                if group is self.task_list:
+                    tile = ft.Container(content=tile, data=task.id)
+                group.controls.append(tile)
+            limit = max(0, limit - len(tasks))
+        if self._done_section is not None:
+            self._done_section.visible = bool(self.done_list.controls)
+
+    async def _on_scroll(self, e: ft.OnScrollEvent) -> None:
+        ft.context.disable_auto_update()
+        if e.control is not self._viewport or e.extent_after > e.viewport_dimension:
+            return
+        if self._last_extent == e.max_scroll_extent:
+            return
+        loaded = self._loaded_count()
+        if loaded < sum(len(tasks) for _, tasks in self._groups):
+            self._last_extent = e.max_scroll_extent
+            before = [len(group.controls) for group, _ in self._groups]
+            self._render_rows(loaded + self._BATCH)
+            changed = [
+                self._done_section if group is self.done_list else group
+                for (group, _), size in zip(self._groups, before) if len(group.controls) != size
+            ]
+            self.page.update(*changed)
+
+    def release(self) -> None:
+        self._refresh_generation += 1
+        for group, _ in self._groups:
+            group.controls.clear()
+        self._groups = ()
+        self._viewport = None
+        self._selection = None
+        self._quick_chips = self._capture_options = None
+        self._quick_project_chip = self._quick_project_text = self._quick_due_text = None
+
     def set_mobile(self, is_mobile: bool) -> None:
         self.submit_btn.visible = is_mobile
+        self.task_input.dense = is_mobile
+        if self._viewport is not None:
+            self._viewport.spacing = 6 if is_mobile else 10
+            self._update_section_header()
+            self._render_rows(self._loaded_count(), reset=True)
 
     def update_translations(self) -> None:
         """Update all translatable text in the view."""
@@ -762,7 +801,9 @@ class TasksView:
             padding=ft.Padding.only(top=6, bottom=2),
         )
 
-        return ft.Column(
+        self._viewport = ft.Column(
+            on_scroll=self._on_scroll,
+            scroll_interval=80,
             alignment=ft.MainAxisAlignment.START,
             controls=[
                 ft.Row(
@@ -783,3 +824,4 @@ class TasksView:
             spacing=6 if self.state.is_mobile else 10,
             expand=True,
         )
+        return self._viewport

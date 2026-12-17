@@ -163,7 +163,7 @@ class AppInitializer:
     async def _init_services(self) -> None:
         """Initialize services."""
         try:
-            self.components.state = await TaskService.load_state_async()
+            self.components.state = await TaskService.load_state_async(include_tasks=False)
         except (DatabaseError, ValueError) as e:
             self.components.state = TaskService.create_empty_state()
             self.components.pending_error = t("load_data_error").format(error=e)
@@ -283,6 +283,7 @@ class AppInitializer:
             self.page, trebnic_api,
             lambda: self.components.auth_ctrl.is_encryption_enabled and not self.components.auth_ctrl.is_unlocked,
         )
+        task_service.before_reset = self.components.chatgpt_bridge.stop
         self.components.claude_service = ClaudeService(trebnic_api)
         self.components.chat_view = ChatView(
             self.page, state, self.components.claude_service, snack, nav_manager.navigate_to,

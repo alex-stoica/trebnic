@@ -23,6 +23,7 @@ from registry import registry, Services
 from services.recurrence import RecurrenceRule, calculate_next_recurrence, calculate_next_recurrence_from_date, set_initial_recurrence_date
 from services.state_manager import StateManager
 from services.settings_service import SettingsService
+from services.time_entry_service import TimeEntryService
 
 
 def safe_parse_time(value: str, default: str) -> time:
@@ -52,6 +53,7 @@ class TaskService:
         self.state = state
         self._page = page
         self._sm = state_manager
+        self.before_reset = None
 
     def set_page(self, page: Any) -> None:
         """Set the Flet page for async task scheduling."""
@@ -83,7 +85,7 @@ class TaskService:
                 await db.set_setting("feedback_email", email)
 
     @staticmethod
-    async def load_state_async() -> AppState:
+    async def load_state_async(*, include_tasks: bool = True) -> AppState:
         """Load application state from database."""
         state = AppState()
 
@@ -98,15 +100,9 @@ class TaskService:
         for p_dict in await db.load_projects():
             state.projects.append(Project.from_dict(p_dict))
 
-        all_tasks = await db.load_tasks()
-        for t_dict in all_tasks:
-            if t_dict.get("is_draft"):
-                continue
-            task = Task.from_dict(t_dict)
-            if t_dict.get("is_done"):
-                state.done_tasks.append(task)
-            else:
-                state.tasks.append(task)
+        state.history_loaded = include_tasks
+        if include_tasks:
+            state.tasks, state.done_tasks = await TaskService._read_history()
 
         state.default_estimated_minutes = await db.get_setting("default_estimated_minutes", 15)
         state.email_weekly_stats = await db.get_setting("email_weekly_stats", False)
@@ -144,6 +140,10 @@ class TaskService:
         incomplete_entry = await db.load_incomplete_time_entry()
         if incomplete_entry:
             state.recovered_timer_entry = TimeEntry.from_dict(incomplete_entry)
+            if not include_tasks:
+                row = await db.load_task_by_id(state.recovered_timer_entry.task_id)
+                if row and not row["is_done"] and not row.get("is_draft"):
+                    state.tasks.append(Task.from_dict(row))
 
         return state
 
@@ -172,11 +172,11 @@ class TaskService:
         """Reload state from database asynchronously.
 
         This is useful after encryption unlock when decrypted data becomes available.
-        Reloads all tasks and projects with decryption enabled.
+        Reloads decrypted projects and loaded history.
 
         Emits REFRESH_UI event to notify UI components to rebuild with fresh data.
         """
-        new_state = await TaskService.load_state_async()
+        new_state = await TaskService.load_state_async(include_tasks=self.state.history_loaded)
 
         # Update the existing state object in place to preserve references.
         self._sm.replace_all(new_state.tasks, new_state.done_tasks, new_state.projects)
@@ -191,6 +191,7 @@ class TaskService:
         """Copy non-list state loaded from the DB into the live AppState object."""
         self.state.default_estimated_minutes = new_state.default_estimated_minutes
         self.state.email_weekly_stats = new_state.email_weekly_stats
+        self.state.reading_suggestions_enabled = new_state.reading_suggestions_enabled
         self.state.language = new_state.language
         set_language(new_state.language)
         self.state.color_scheme = new_state.color_scheme
@@ -214,7 +215,7 @@ class TaskService:
         """Reload state from database (sync wrapper).
 
         This is useful after encryption unlock when decrypted data becomes available.
-        Reloads all tasks and projects with decryption enabled.
+        Reloads decrypted projects and loaded history.
 
         Prefer reload_state_async() when in an async context to avoid event loop conflicts.
         """
@@ -374,6 +375,8 @@ class TaskService:
         await self.save_edit(task, replace(task, title=new_title))
 
     async def set_task_due_date(self, task: Task, due_date: Optional[date]) -> None:
+        if due_date is None and task.recurrent and not task.recurrence_from_completion:
+            raise ValueError("Clear recurrence before removing its due date")
         await self.save_edit(task, replace(task, due_date=due_date))
 
     async def set_task_estimate(self, task: Task, estimated_seconds: int) -> None:
@@ -398,11 +401,27 @@ class TaskService:
                     await stage()
                 yield
 
-    async def complete_task(self, task: Task, completed_at: Optional[datetime] = None, *, failed: bool = False) -> Optional[Task]:
-        """Complete at the supplied time or now, returning any new occurrence."""
+    async def complete_task(
+        self, task: Task, completed_at: Optional[datetime] = None, *,
+        failed: bool = False, duration_seconds: int = 0,
+    ) -> Optional[Task]:
+        """Complete once and return any successor."""
+        if type(duration_seconds) is not int or duration_seconds < 0:
+            raise ValueError("Expected non-negative whole seconds")
         now = datetime.now()
+        if duration_seconds and completed_at and completed_at > now + timedelta(minutes=1):
+            raise ValueError("time entry cannot be in the future")
         completed_at = now if completed_at is None else min(completed_at, now)
-        async with self._finish_timer(task.id):
+        async with self._finish_timer(task.id), db.atomic() if duration_seconds else nullcontext():
+            if duration_seconds:
+                current = await db.load_task_by_id(task.id)
+                if current is None:
+                    raise DatabaseError("Task no longer exists")
+                if not current["is_done"]:
+                    entries = registry.get(Services.TIME_ENTRY) or TimeEntryService()
+                    await entries.add_manual_entry(
+                        task.id, completed_at - timedelta(seconds=duration_seconds), completed_at
+                    )
             completed, successor = await db.complete_task_and_continue(
                 task.id, completed_at, failed, self._next_occurrence
             )
@@ -494,24 +513,45 @@ class TaskService:
             self._sync_task(task, data)
         return task.due_date
 
-    async def refresh_state_tasks(self) -> None:
-        """Refresh state.tasks and state.done_tasks from database.
+    async def ensure_history(self) -> None:
+        if not self.state.history_loaded:
+            await self.refresh_state_tasks()
 
-        This ensures state reflects the current database contents,
-        which is needed for views like calendar that read from state directly.
-        """
-        all_tasks = await db.load_tasks()
-        new_tasks = []
-        new_done = []
-        for t_dict in all_tasks:
-            if t_dict.get("is_draft"):
-                continue
-            task = Task.from_dict(t_dict)
-            if t_dict.get("is_done"):
-                new_done.append(task)
-            else:
-                new_tasks.append(task)
-        self._sm.replace_tasks(new_tasks, new_done)
+    async def load_task(self, task_id: int, *, pending_only: bool = False) -> Optional[Task]:
+        row = await db.load_task_by_id(task_id)
+        current = self.state.get_task_by_id(task_id)
+        if current is not None:
+            self._sm.remove_task_from_any(current)
+        if not row or row.get("is_draft"):
+            return None
+        task = Task.from_dict(row)
+        if row["is_done"]:
+            self._sm.add_done_task(task)
+            return None if pending_only else task
+        self._sm.add_task(task)
+        return task
+
+    @staticmethod
+    async def _read_history() -> tuple[list[Task], list[Task]]:
+        pending, done = [], []
+        for row in await db.load_tasks():
+            if not row.get("is_draft"):
+                (done if row["is_done"] else pending).append(Task.from_dict(row))
+        return pending, done
+
+    async def refresh_state_tasks(self) -> None:
+        """Reload tasks for shared state."""
+        self._sm.replace_tasks(*await self._read_history())
+        self.state.history_loaded = True
+
+    async def get_calendar_tasks(self, start: date, end: date) -> dict[date, tuple[list[Task], list[Task]]]:
+        days = {}
+        for row in await db.load_tasks_filtered(calendar_range=(start, end)):
+            task = Task.from_dict(row)
+            day = task.completed_at.date() if row["is_done"] and task.completed_at else task.due_date
+            pending, done = days.setdefault(day, ([], []))
+            (done if row["is_done"] else pending).append(task)
+        return days
 
     async def get_filtered_tasks(
         self,
@@ -578,24 +618,19 @@ class TaskService:
 
     async def reset(self) -> None:
         """Reset database to default state."""
+        if self.before_reset is not None:
+            try:
+                await self.before_reset()
+            except Exception as exc:
+                raise DatabaseError("Cannot disconnect the local bridge") from exc
         await db.clear_all()
         await db.seed_default_data()
         await TaskService._seed_email_config()
         self.state.viewing_task_id = None
         self.state.selected_projects.clear()
-        new_projects = [Project.from_dict(p) for p in await db.load_projects()]
-        new_tasks = []
-        new_done = []
-        for t_dict in await db.load_tasks():
-            if t_dict.get("is_draft"):
-                continue
-            task = Task.from_dict(t_dict)
-            if t_dict.get("is_done"):
-                new_done.append(task)
-            else:
-                new_tasks.append(task)
-        self._sm.replace_all(new_tasks, new_done, new_projects)
-        self._copy_loaded_settings(await TaskService.load_state_async())
+        fresh = await TaskService.load_state_async(include_tasks=self.state.history_loaded)
+        self._sm.replace_all(fresh.tasks, fresh.done_tasks, fresh.projects)
+        self._copy_loaded_settings(fresh)
 
     def task_name_exists(self, name: str, exclude_task: Task) -> bool:
         """Check if a task name already exists (sync, in-memory check)."""

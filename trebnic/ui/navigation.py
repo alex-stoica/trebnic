@@ -27,7 +27,6 @@ class NavigationManager:
         self._menu_btn: Optional[ft.IconButton] = None
         self._nav_content: Optional[ft.Column] = None
         self._on_content_update: Optional[Callable[[], Any]] = None
-        self._on_refresh: Optional[Callable[[], None]] = None
         self._settings_menu: Optional[ft.PopupMenuButton] = None
         self._get_settings_items: Optional[Callable[[], list]] = None
 
@@ -42,7 +41,6 @@ class NavigationManager:
         nav_content: ft.Column,
         settings_menu: ft.PopupMenuButton,
         on_content_update: Callable[[], Any],
-        on_refresh: Callable[[], None],
         get_settings_items: Callable[[], list],
     ) -> None:
         """Wire up navigation components."""
@@ -55,7 +53,6 @@ class NavigationManager:
         self._nav_content = nav_content
         self._settings_menu = settings_menu
         self._on_content_update = on_content_update
-        self._on_refresh = on_refresh
         self._get_settings_items = get_settings_items
 
     def select_nav(self, name: NavItem) -> None:
@@ -114,9 +111,9 @@ class NavigationManager:
  
         if self._on_content_update:
             self.page.run_task(self._on_content_update)
-        if self._on_refresh:
-            self._on_refresh()
-        self.page.update()
+            ft.context.disable_auto_update()
+        else:
+            self.page.update()
 
     def handle_resize(self, is_mobile: bool) -> None:
         """Handle layout changes based on mobile/desktop mode."""
@@ -147,6 +144,7 @@ class NavigationManager:
         Uses page.show_drawer() which is async in Flet 0.80+.
         """
         if self._drawer:
+            ft.context.disable_auto_update()
             self.page.run_task(self.page.show_drawer)
 
     def set_project_btns(self, project_btns: Dict[str, Any]) -> None:
