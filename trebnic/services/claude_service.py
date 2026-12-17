@@ -4,6 +4,7 @@ Communicates with the Claude Messages API via httpx. Defines tools that map
 to TrebnicAPI methods and handles the tool_use loop internally so callers
 receive a final text response.
 """
+import asyncio
 import json
 import logging
 from datetime import date
@@ -18,6 +19,7 @@ from database.helpers import CHAT_API_KEY_SETTING as SETTING_KEY
 from i18n import LANGUAGES, get_language, t
 from models.entities import AppState
 from services.assistant_catalog import TOOLS
+from services import chat_session
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +58,11 @@ def _build_system_prompt(state: AppState) -> str:
 
 async def save_api_key(key: str) -> None:
     """Save API key, encrypting it if encryption is enabled."""
-    await db.set_setting(SETTING_KEY, key, encrypt=True)
+    chat_session.invalidate()
+    try:
+        await db.set_setting(SETTING_KEY, key, encrypt=True)
+    finally:
+        chat_session.invalidate()
 
 
 async def load_api_key() -> Optional[str]:
@@ -136,7 +142,14 @@ class ClaudeService:
             httpx.HTTPStatusError: On API errors (4xx/5xx).
             httpx.TimeoutException: On request timeout.
         """
+        epoch, generation = chat_session.epoch(), db.data_generation
+
+        def check():
+            if epoch != chat_session.epoch() or generation != db.data_generation:
+                raise asyncio.CancelledError
+
         api_key = await load_api_key()
+        check()
         if not api_key:
             raise ValueError(t("api_key_required"))
 
@@ -155,7 +168,8 @@ class ClaudeService:
                     "tools": TOOLS,
                 }
 
-                resp = await client.post(
+                check()
+                resp = await chat_session.send(client.post,
                     API_URL,
                     json=payload,
                     headers={
@@ -164,6 +178,7 @@ class ClaudeService:
                         "content-type": "application/json",
                     },
                 )
+                check()
                 resp.raise_for_status()
                 data = resp.json()
 
@@ -187,8 +202,9 @@ class ClaudeService:
 
                 tool_results = []
                 for tu in tool_uses:
+                    check()
                     result_str, action = await self._execute_tool(
-                        tu["name"], tu["input"], state,
+                        tu["name"], tu["input"], state, check=check,
                     )
                     if action:
                         tool_actions.append(action)
@@ -208,19 +224,18 @@ class ClaudeService:
         self,
         name: str,
         args: Dict[str, Any],
-        state: AppState,
+        state: AppState, *, check=None,
     ) -> Tuple[str, Optional[Dict[str, str]]]:
-        """Execute a tool call. Never raises — errors become tool_result."""
         try:
-            return await self._dispatch(name, args, state)
+            return await self._dispatch(name, args, state, check=check)
         except Exception as exc:
-            logger.exception("Tool execution error: %s", name)
-            return json.dumps({"error": str(exc)}), None
+            logger.warning("Tool failure: %s", type(exc).__name__)
+            return json.dumps({"error": "Command failed"}), None
 
-    async def _dispatch(self, name, args, state):
+    async def _dispatch(self, name, args, state, *, check=None):
         if name == "set_due_date":
             args = {"due_date": None, **args}
-        result, action = await self._api.assistant_commands.run(name, args, state)
+        result, action = await self._api.assistant_commands.run(name, args, state, check=check)
         if name == "set_due_date" and result["due_date"] is None:
             result = {**result, "due_date": "none"}
         return json.dumps(result, ensure_ascii=False), action

@@ -59,23 +59,17 @@ async def main(page: ft.Page) -> None:
     """Start Trebnic."""
     if os.environ.get("FLET_PLATFORM") == "android":
         import logging
-        import traceback
 
         class LogcatHandler(logging.Handler):
             def emit(self, record):
                 if record.levelno >= logging.WARNING:
-                    subprocess.run(["log", "-t", "TREBNIC_PY", self.format(record)[:1000]])
+                    subprocess.run(["log", "-t", "TREBNIC_PY", f"{record.levelname} {record.name} {record.lineno}"])
 
         logging.root.addHandler(LogcatHandler())
         logging.root.setLevel(logging.WARNING)
 
-        # Install global exception hook to log unhandled errors to logcat
-        _original_excepthook = sys.excepthook
-
         def _logcat_excepthook(exc_type, exc_value, exc_tb):
-            msg = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-            _android_log(f"UNHANDLED: {msg[:900]}")
-            _original_excepthook(exc_type, exc_value, exc_tb)
+            _android_log(f"UNHANDLED: {exc_type.__name__}")
 
         sys.excepthook = _logcat_excepthook
 

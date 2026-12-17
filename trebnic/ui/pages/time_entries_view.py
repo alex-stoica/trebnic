@@ -91,28 +91,27 @@ class TimeEntriesView:
     def _calculate_gaps(
         self, entries: List[TimeEntry]
     ) -> List[Tuple[str, int, datetime, datetime]]:
-        """Calculate gaps between consecutive time entries."""
         gaps = []
-        if len(entries) < 2:
-            return gaps
-
-        for i in range(len(entries) - 1):
-            current = entries[i]
-            next_entry = entries[i + 1]
-
-            if current.end_time and next_entry.start_time:
-                gap_seconds = int(
-                    (next_entry.start_time - current.end_time).total_seconds()
-                )
-                if gap_seconds >= GAP_THRESHOLD_SECONDS:
-                    gaps.append((
-                        "gap",
-                        gap_seconds,
-                        current.end_time,
-                        next_entry.start_time,
-                    ))
-
+        end = None
+        for entry in sorted(entries, key=lambda e: e.start_time):
+            if end is not None:
+                seconds = int((entry.start_time - end).total_seconds())
+                if seconds >= GAP_THRESHOLD_SECONDS:
+                    gaps.append(("gap", seconds, end, entry.start_time))
+            if entry.end_time and (end is None or entry.end_time > end):
+                end = entry.end_time
         return gaps
+
+    @staticmethod
+    def _covered_seconds(entries):
+        end = None
+        total = 0
+        for entry in sorted(entries, key=lambda e: e.start_time):
+            if entry.end_time and (end is None or entry.end_time > end):
+                start = max(entry.start_time, end) if end else entry.start_time
+                total += max(0, int((entry.end_time - start).total_seconds()))
+                end = entry.end_time
+        return total
 
     def _build_timeline_dot(self, color: str, is_running: bool = False) -> ft.Container:
         """Build a timeline dot indicator."""
@@ -665,7 +664,7 @@ class TimeEntriesView:
         gaps: List[Tuple[str, int, datetime, datetime]],
     ) -> ft.Container:
         """Build a summary stats row."""
-        total_work = sum(e.duration_seconds for e in entries if e.end_time)
+        total_work = self._covered_seconds(entries)
         total_gaps = sum(g[1] for g in gaps)
         total_time = total_work + total_gaps
         efficiency = (total_work / total_time * 100) if total_time > 0 else 100
@@ -855,7 +854,7 @@ class TimeEntriesView:
                 # Check for gap after this entry
                 if gap_index < len(gaps):
                     gap_type, gap_seconds, gap_start, gap_end = gaps[gap_index]
-                    if entry.end_time and entry.end_time == gap_start:
+                    if i + 1 < len(entries) and entries[i + 1].start_time == gap_end:
                         self._entries_container.controls.append(
                             self._build_gap_row(gap_seconds, gap_start, gap_end)
                         )

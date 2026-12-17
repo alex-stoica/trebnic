@@ -47,9 +47,9 @@ class VoiceInput:
         self._clear()
         if self._ready:
             try:
-                await self.service.cancel()
-            except Exception:
-                logger.exception("Could not cancel dictation")
+                await asyncio.wait_for(self.service.cancel(), 2.5)
+            except Exception as exc:
+                logger.warning("Dictation cancellation: %s", type(exc).__name__)
 
     async def toggle(self, field: ft.TextField, button: ft.IconButton):
         if field is None or field.disabled:

@@ -153,6 +153,31 @@ def voice_editor(app, monkeypatch, connect_voice):
     return editor
 
 
+async def test_note_save_starts_before_speech_cancellation_returns(app, voice_editor):
+    import asyncio
+
+    await app.notes.save_note(date.today(), "Original")
+    await open_note(app, date.today())
+    await voice_editor._on_mic_tap()
+    voice_editor._note_field.value = "Edited"
+    saved, release = asyncio.Event(), asyncio.Event()
+    persist = voice_editor._save_draft
+
+    async def record(*args, **kwargs):
+        result = await persist(*args, **kwargs)
+        saved.set()
+        return result
+
+    voice_editor.voice.service.cancel = release.wait
+    voice_editor._save_draft = record
+    finishing = asyncio.create_task(voice_editor.finish_editing())
+    try:
+        await asyncio.wait_for(saved.wait(), 1)
+    finally:
+        release.set()
+        await finishing
+
+
 async def test_note_dictation_preserves_instruction_across_sessions(app, voice_editor, monkeypatch):
     editor = voice_editor
     day = date.today()

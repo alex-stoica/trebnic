@@ -25,6 +25,7 @@ from config import (
 )
 from i18n import t
 from models.entities import AppState
+from services import chat_session
 from services.claude_service import ClaudeService, save_api_key, load_api_key
 from ui.voice_input import VoiceInput
 from ui.helpers import SnackService, accent_btn, friendly_http_error, markdown_text
@@ -65,7 +66,7 @@ class ChatView:
         self._mic_btn: Optional[ft.IconButton] = None
 
     def _reset_conversation(self) -> None:
-        """Reset conversation state for a fresh chat session."""
+        chat_session.invalidate()
         self._messages = []
 
     # ── Chat bubbles ───────────────────────────────────────────────────
@@ -144,7 +145,10 @@ class ChatView:
         # Clear input and add user bubble
         self._input_field.value = ""
         messages = self._messages
+        epoch = chat_session.epoch()
         await self.voice.cancel()
+        if epoch != chat_session.epoch():
+            return
         if messages is not self._messages:
             return
         self._add_bubble(self._user_bubble(text))
@@ -175,7 +179,7 @@ class ChatView:
         except Exception as exc:
             if messages is self._messages:
                 if not isinstance(exc, ValueError):
-                    logger.exception("Chat error")
+                    logger.warning("Chat error: %s", type(exc).__name__)
                 detail = str(exc) if isinstance(exc, ValueError) else friendly_http_error(exc)
                 self._add_bubble(self._error_bubble(detail))
         finally:

@@ -59,7 +59,8 @@ async def bootstrap(
     if db_path is not None:
         configure_db_path(db_path)
 
-    # Register core services in registry
+    if db._conn is None:
+        _clear_session()
     registry.register(Services.EVENT_BUS, event_bus)
 
     if register_crypto:
@@ -107,10 +108,28 @@ async def bootstrap(
     )
 
 
+def _clear_session():
+    from services.chat_session import invalidate
+    invalidate()
+    try:
+        from services.auth import AuthService
+        from services.crypto import crypto
+    except ImportError:
+        return
+    AuthService.reset_instance()
+    crypto.lock()
+    crypto.protection_enabled = False
+
+
 async def shutdown() -> None:
     """Drain timers and close storage."""
     timer = registry.get(Services.TIMER)
     if timer:
         timer.cleanup()
         await timer.wait_closed()
-    await db.close()
+    try:
+        await db.close()
+    finally:
+        _clear_session()
+        registry.clear()
+        event_bus.clear()

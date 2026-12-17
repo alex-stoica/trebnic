@@ -52,7 +52,7 @@ async def values():
     project = next(project for project in dump["projects"] if project["id"] == "p")
     assert "claude_api_key" not in dump["settings"]
     return [task["title"], task["notes"], project["name"], dump["daily_notes"][0]["content"],
-            await db.get_setting("claude_api_key"), dump["settings"]["remote_command:test"]]
+            await db.get_setting("claude_api_key"), await db.get_setting("remote_command:test")]
 
 
 async def reopen():

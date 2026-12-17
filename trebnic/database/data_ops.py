@@ -62,7 +62,7 @@ class DataOpsMixin:
 
                 settings: Dict[str, Any] = {}
                 async with conn.execute(
-                    "SELECT key, value FROM settings WHERE key NOT IN (?,?,?,?,?,?)",
+                    "SELECT key, value FROM settings WHERE key NOT GLOB 'remote_command:*' AND key NOT IN (?,?,?,?,?,?)",
                     (*LOCAL_CREDENTIALS, DATA_GENERATION_SETTING, ALARM_GENERATION_SETTING, *ALARM_ID_SETTINGS),
                 ) as cur:
                     for r in await cur.fetchall():
@@ -238,9 +238,9 @@ class DataOpsMixin:
                           notes=prepare_field(t.get("notes") or "", f"tasks.notes:{t['id']}")) for t in tasks]
             daily_notes = [dict(n, content=prepare_field(n.get("content") or "", f"daily_notes.content:{n['date']}")) for n in daily_notes]
             settings = {
-                key: prepare_field(value, f"settings.value:{key}") if key.startswith("remote_command:") else value
+                key: value
                 for key, value in settings.items()
-                if key not in local_keys and (allowed_settings is None or key in allowed_settings)
+                if not key.startswith("remote_command:") and key not in local_keys and (allowed_settings is None or key in allowed_settings)
             }
             timer = registry.get(Services.TIMER)
             async with self.generation_lock, (timer.restoring_backup() if timer else nullcontext()), self._transaction(replace_data=True) as conn:

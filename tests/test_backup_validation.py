@@ -191,10 +191,8 @@ async def test_password_restores_legacy_backup_to_another_installation(
         assert "biometric_wrapped_key" not in restored["settings"]
     assert await load_api_key() == ("destination-example" if protected_destination else None)
     assert "claude_api_key" not in restored["settings"]
-    if not via_api:
-        value = restored["settings"]["remote_command:sample"]
-        assert value.startswith(ENCRYPTED_PREFIX) is protected_destination
-        assert unlocked.decrypt_if_encrypted(value) == '{"status":"applied"}'
+    assert "remote_command:sample" not in snapshot["settings"]
+    assert "remote_command:sample" not in restored["settings"]
 
 
 @pytest.mark.parametrize("field", ["due_date", "recurrence_end_date", "reading_since", "date", "account_created"])

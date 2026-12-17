@@ -99,6 +99,7 @@ async def test_reopens_only_after_explicit_connect(relay, tmp_path):
 async def test_android_resumes_without_permission_prompt_or_hourly_stop(relay):
     bridge = new_bridge(ft.PagePlatform.ANDROID)
     service = bridge.runner.service
+    service.resume_allowed = AsyncMock(return_value=True)
     service.request_permissions = AsyncMock(return_value=True)
     service.start_foreground_service = AsyncMock()
     service.stop_foreground_service = AsyncMock()
@@ -111,6 +112,14 @@ async def test_android_resumes_without_permission_prompt_or_hourly_stop(relay):
     await asyncio.wait_for(relay.wait(), 1)
     service.request_permissions.assert_awaited_once()
     assert service.start_foreground_service.await_count == 2
+    await bridge.runner.stop()
+    service.resume_allowed.return_value = False
+    await bridge.resume()
+    assert not bridge.running
+    service.resume_allowed.return_value = True
+    bridge._until = 1
+    await bridge.resume()
+    assert not bridge.running
     await bridge.close()
     await bridge.resume()
     assert not bridge.running

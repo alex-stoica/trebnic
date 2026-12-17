@@ -15,6 +15,14 @@ from ui.pages.profile_view import ProfilePage
 from ui.pages.time_entries_view import TimeEntriesView
 
 
+def test_nested_sessions_count_only_time_covered_by_the_clock():
+    view = TimeEntriesView.__new__(TimeEntriesView)
+    entries = [Mock(start_time=datetime(2026, 1, 1, a), end_time=datetime(2026, 1, 1, b))
+               for a, b in [(12, 13), (10, 11), (9, 13)]]
+    assert view._calculate_gaps(entries) == []
+    assert view._covered_seconds(entries) == 4 * 3600
+
+
 def profile(state):
     return ProfilePage(Mock(services=[], height=680), state, Mock(), Mock(), Mock(), Mock())
 

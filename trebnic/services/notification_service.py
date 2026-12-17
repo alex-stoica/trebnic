@@ -134,6 +134,9 @@ class NotificationService:
         self._deferred_alarms = 0
         self._scheduled_ids = None
         self._failed_ids = set()
+        self._private_plan = False
+        self._exact_denied = False
+        self._urgent_overflow = 0
         self._alarm_receipts = {}
         self._pending_payloads = {}
         self._dated_window = None
@@ -787,12 +790,11 @@ class NotificationService:
         used = set()
         for group in grouped:
             task, delivery = group[0]
-            slot = task.id * 64 + (delivery.date() - now.date()).days
-            nid = 2000000 + slot
-            if nid >= INACTIVITY_NOTIFICATION_ID or nid in used:
-                nid = -1 - (slot % 2**31)
-                while nid in used:
-                    nid = -1 if nid == -(2**31) else nid - 1
+            group_key = f"task:{task.id}" if task.due_date else "undated"
+            identity = f"{group_key}:{delivery.isoformat()}"
+            nid = -1 - (int.from_bytes(sha256(identity.encode()).digest()[:4], "big") % 2**31)
+            while nid in used:
+                nid = -1 if nid == -(2**31) else nid - 1
             used.add(nid)
             planned.append((nid, group))
         # Save IDs before scheduling so an interrupted rebuild can be cancelled.
@@ -1092,7 +1094,10 @@ class NotificationService:
             await db.set_setting(ALARM_GENERATION_SETTING, db.data_generation)
         self._scheduled_ids = set()
         self._failed_ids.clear()
+        self._urgent_overflow = 0
+        self._exact_denied = False
         try:
+            self._private_plan = bool(await db.get_setting("encryption_enabled", False))
             try:
                 present = await self._present_alarm_ids()
             except (NotificationError, OSError) as error:
@@ -1100,6 +1105,23 @@ class NotificationService:
                 present = None
             if present is None:
                 return False
+            if self._private_plan or self._is_app_locked():
+                managed = set(_FIXED_ALARM_IDS)
+                for key in _ALARM_KEYS:
+                    managed.update(await db.get_setting(key, []))
+                for nid, raw in list(self._pending_payloads.items()):
+                    if nid not in managed:
+                        continue
+                    try:
+                        data = json.loads(raw or "{}")
+                    except (TypeError, ValueError):
+                        data = {}
+                    if not isinstance(data, dict) or data.get("private") is not True:
+                        if not await self._cancel_extension_notification(nid):
+                            self._failed_ids.add(nid)
+                        else:
+                            self._pending_payloads.pop(nid, None)
+                            present.discard(nid)
             self._alarm_plan = []
             self._deferred_alarms = 0
             if self._is_notifications_enabled():
@@ -1110,11 +1132,19 @@ class NotificationService:
             self._deferred_alarms += max(0, len(plan) - available)
             if self._deferred_alarms:
                 logger.warning("Deferred %d alarms until renewal", self._deferred_alarms)
+            soon = datetime.now() + timedelta(days=1)
+            self._urgent_overflow += sum(when <= soon for when, *_ in plan[available:])
             plan = plan[:available]
+            if self._urgent_overflow and plan:
+                when, nid, _, _ = plan[-1]
+                count = self._urgent_overflow + 1
+                plan[-1] = (when, nid, (nid, self._task_count_title(count), t("reminder_overflow"), when, None),
+                            {"payload": {"kind": "overflow", "count": count}})
+                self._deferred_alarms -= self._urgent_overflow
             await self._prune_alarms(present, keep={nid for _, nid, _, _ in plan})
             for _, _, args, kwargs in plan:
                 await self._submit_alarm(*args, **kwargs)
-            return not self._failed_ids
+            return not self._failed_ids and (not self._urgent_overflow or bool(plan))
         except DatabaseError as error:
             logger.warning("Alarm plan incomplete: %s", error)
             return False
@@ -1412,7 +1442,7 @@ class NotificationService:
         if crypto is None:
             return False
         if crypto.is_available:
-            return not crypto.is_unlocked
+            return getattr(crypto, "protection_enabled", True) and not crypto.is_unlocked
         return False
 
     async def _deliver_extension_notification(
@@ -1480,12 +1510,21 @@ class NotificationService:
         when = args[3] if len(args) > 3 else kwargs["scheduled_time"]
         insort(self._alarm_plan, (when, nid, args, kwargs), key=lambda item: item[0])
         if len(self._alarm_plan) > _ALARM_BUDGET:
-            self._alarm_plan.pop()
+            removed = self._alarm_plan.pop()
+            self._urgent_overflow += int(removed[0] <= datetime.now() + timedelta(days=1))
             self._deferred_alarms += 1
 
     async def _submit_alarm(self, *args, reading_trigger=None, **kwargs) -> bool:
         notification_id = args[0] if args else kwargs["notification_id"]
         try:
+            crypto = registry.get(Services.CRYPTO)
+            if self._private_plan or getattr(crypto, "protection_enabled", False) or self._is_app_locked():
+                when = args[3] if len(args) > 3 else kwargs["scheduled_time"]
+                args = (notification_id, t("reminder_private"), t("unlock_to_see_details"), when, None)
+                kwargs = dict(visibility="secret", category="reminder", payload={"private": True},
+                              schedule_mode=kwargs.get("schedule_mode", "inexact_allow_while_idle"))
+            if self._exact_denied and kwargs.get("schedule_mode") == "exact_allow_while_idle":
+                kwargs["schedule_mode"] = "inexact_allow_while_idle"
             ok = await self._schedule_extension_notification(*args, **kwargs)
         except OSError as error:
             logger.error("Alarm transport failed for %s: %s", notification_id, error)
@@ -1574,15 +1613,19 @@ class NotificationService:
             return True
         except NotificationError as e:
             logger.error(f"[NOTIF] schedule_notification failed: {e}")
-            if schedule_mode == "exact_allow_while_idle":
-                # Android may revoke exact-alarm access. Keep a best-effort
-                # reminder instead of silently dropping it altogether.
-                kwargs["schedule_mode"] = "inexact_allow_while_idle"
-                try:
-                    result = await self._flet_notifications.schedule_notification(**kwargs)
-                    return str(result).lower() == "ok"
-                except NotificationError:
-                    logger.exception("[NOTIF] Reminder fallback also failed")
+            if schedule_mode == "exact_allow_while_idle" and any(reason in str(e).lower() for reason in (
+                "exact_alarms_not_permitted", "schedule_exact_alarm", "exact alarms are not permitted",
+                "permission denied", "exact alarm permission",
+            )):
+                self._exact_denied = True
+                return await self._submit_alarm(
+                    notification_id, title, body, scheduled_time, task_id,
+                    match_date_time_components=match_date_time_components,
+                    schedule_mode="inexact_allow_while_idle", actions=actions, style=style, payload=payload,
+                    channel_id=channel_id, channel_name=channel_name, channel_description=channel_description,
+                    group_key=group_key, set_as_group_summary=set_as_group_summary,
+                    group_alert_behavior=group_alert_behavior, visibility=visibility, category=category,
+                )
             return False
 
     async def _cancel_extension_notification(self, notification_id: int) -> bool:

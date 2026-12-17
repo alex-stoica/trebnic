@@ -57,6 +57,9 @@ class NavigationManager:
 
     def select_nav(self, name: NavItem) -> None:
         """Open an unfiltered navigation view."""
+        if self.state.current_page == PageType.CHAT:
+            from services.chat_session import invalidate
+            invalidate()
         self.state.selected_nav = name
         self.state.selected_projects.clear()
         if name == NavItem.NOTES:
@@ -86,6 +89,9 @@ class NavigationManager:
 
     def navigate_to(self, page_name: PageType) -> None:
         """Navigate to a specific page."""
+        if self.state.current_page == PageType.CHAT:
+            from services.chat_session import invalidate
+            invalidate()
         self.state.current_page = page_name
         if self._on_content_update:
             self.page.run_task(self._on_content_update)

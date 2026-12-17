@@ -25,6 +25,38 @@ def alarms(services):
     NotificationService.reset_instance()
 
 
+async def test_encrypted_plan_removes_old_details_before_failed_replacement(alarms):
+    native = alarms._flet_notifications
+    native.get_pending_notifications.return_value = [{"id": 9000}, {"id": 123456}]
+    native.schedule_notification.return_value = "failed"
+    await db.set_setting("encryption_enabled", True)
+
+    async def plan(state):
+        await alarms._plan_alarm(9000, "private title", "private text", datetime.now() + timedelta(hours=1), 5)
+
+    alarms._schedule_android_digests = plan
+    assert not await alarms._schedule_all_digests()
+    native.cancel.assert_awaited_once_with(9000)
+    call = native.schedule_notification.await_args.kwargs
+    assert "private title" not in str(call) and "private text" not in str(call)
+    assert '"private": true' in call["payload"] and not call.get("actions")
+
+
+async def test_near_overflow_replaces_last_slot_with_summary(alarms, monkeypatch):
+    monkeypatch.setattr("services.notification_service._ALARM_BUDGET", 2)
+    when = datetime.now() + timedelta(hours=1)
+
+    async def plan(state):
+        for nid in range(3):
+            await alarms._plan_alarm(nid + 1, "title", "body", when, None)
+
+    alarms._schedule_android_digests = plan
+    alarms._schedule_extension_notification = AsyncMock(return_value=True)
+    assert await alarms._schedule_all_digests()
+    calls = alarms._schedule_extension_notification.await_args_list
+    assert len(calls) == 2 and calls[-1].kwargs["payload"] == {"kind": "overflow", "count": 2}
+
+
 async def test_failure_retains_previous_alarms(alarms):
     native = alarms._flet_notifications
     native.get_pending_notifications.return_value = [{"id": i} for i in range(9000, 16000, 1000)]
@@ -257,7 +289,7 @@ async def test_custom_ids_never_overlap_inactivity(alarms, monkeypatch):
     await alarms._schedule_custom_reminders(state)
     await alarms._schedule_inactivity_reminders(state)
     ids = await db.get_setting("custom_reminder_alarm_ids")
-    assert len(set(ids)) == 4 and 2999936 in ids
+    assert len(set(ids)) == 4 and all(i < 0 for i in ids)
     assert all(-(2**31) <= nid < 3000000 for nid in ids)
     assert await db.get_setting("inactivity_alarm_ids") == [3000000]
     await alarms._schedule_custom_reminders(state)

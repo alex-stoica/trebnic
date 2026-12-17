@@ -80,8 +80,10 @@ class AssistantCommands:
         self._api = api
         self.lock = asyncio.Lock()
 
-    async def run(self, name, args, state):
+    async def run(self, name, args, state, *, check=None):
         async with self.lock:
+            if check:
+                check()
             return await self.dispatch(name, args, state)
 
     async def dispatch(

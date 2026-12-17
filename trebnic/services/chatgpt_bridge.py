@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 import os
 from pathlib import Path
 import socket
@@ -84,6 +85,7 @@ class ChatGPTBridge:
         self._desktop_task = None
         self._storage = SecureStorage()
         self._loaded = False
+        self._until = 0
 
     async def _load(self):
         if self._loaded:
@@ -93,6 +95,7 @@ class ChatGPTBridge:
             config = json.loads(stored if stored is not None else self.path.read_text(encoding="utf-8"))
             self.url, self.token = self._credentials(config["url"], config["token"])
             self.enabled = config.get("enabled") is True
+            self._until = int(config.get("until", 0))
             if stored is None:
                 await self._save(self.enabled)
         self._remove_legacy()
@@ -114,7 +117,7 @@ class ChatGPTBridge:
         return url.strip().rstrip("/"), token.strip()
 
     async def _save(self, enabled):
-        record = json.dumps({"url": self.url, "token": self.token, "enabled": enabled})
+        record = json.dumps({"url": self.url, "token": self.token, "enabled": enabled, "until": self._until})
         await self._storage.set(self._key, record)
         if await self._storage.get(self._key) != record:
             raise BridgeError("bridge_storage_error")
@@ -128,12 +131,23 @@ class ChatGPTBridge:
 
     async def _begin(self):
         if self.page.platform == ft.PagePlatform.ANDROID:
-            await self.runner.start(self.listen, notification_id=7301,
-                                    title=t("bridge_notification_title"),
-                                    body=t("bridge_notification_body"))
+            until = time.strftime("%H:%M", time.localtime(self._until))
+            if not await self.runner.start(
+                self._android_session, notification_id=7301, title=t("bridge_notification_title"),
+                body=t("bridge_notification_body").format(until=until),
+            ):
+                raise BridgeError("bridge_retrying")
         else:
             self._desktop_task = asyncio.create_task(self.listen())
         self.status = "bridge_retrying"
+
+    async def _android_session(self):
+        try:
+            async with asyncio.timeout(max(0, self._until - time.time())):
+                await self.listen()
+        except TimeoutError:
+            self.enabled = False
+            self.status = "bridge_disconnected"
 
     async def start(self, url, token):
         url, token = self._credentials(url, token)
@@ -153,13 +167,14 @@ class ChatGPTBridge:
             if self.page.platform == ft.PagePlatform.ANDROID and not await self.runner.service.request_permissions():
                 raise BridgeError("bridge_permission")
             await self._halt()
-            previous = self.url, self.token
+            previous = self.url, self.token, self._until
+            self._until = int(time.time()) + 345 * 60
             self.url, self.token = url, token
             try:
                 await self._begin()
                 await self._save(True)
             except (OSError, RuntimeError, ValueError, ft.FletException, asyncio.CancelledError):
-                self.url, self.token = previous
+                self.url, self.token, self._until = previous
                 await self._halt()
                 raise
 
@@ -175,8 +190,19 @@ class ChatGPTBridge:
             if not self.enabled:
                 return
             try:
+                if self.page.platform == ft.PagePlatform.ANDROID:
+                    allowed = getattr(self.runner.service, "resume_allowed", None)
+                    if allowed is None or not await allowed(7301):
+                        self.status = "bridge_disconnected"
+                        return
+                    if not self._until:
+                        self._until = int(time.time()) + 345 * 60
+                        await self._save(True)
+                    if self._until <= time.time():
+                        self.status = "bridge_disconnected"
+                        return
                 await self._begin()
-            except (RuntimeError, ValueError, TimeoutError, ft.FletException):
+            except (OSError, RuntimeError, ValueError, ft.FletException):
                 self.status = "bridge_disconnected"
 
     @property
@@ -234,7 +260,16 @@ class ChatGPTBridge:
                                                      json={"action": "poll"})
                         response.raise_for_status()
                         retry = False
-                        for command in response.json().get("commands", []):
+                        data = response.json()
+                        commands = data.get("commands") if isinstance(data, dict) else None
+                        if not isinstance(commands, list):
+                            raise ValueError("Invalid poll")
+                        for command in commands:
+                            if (not isinstance(command, dict) or not isinstance(command.get("id"), str)
+                                    or not isinstance(command.get("name"), str)
+                                    or not isinstance(command.get("arguments", {}), dict)):
+                                retry = True
+                                continue
                             result = await self.commands.execute(command)
                             if not await self._send_result(client, command, result):
                                 retry = True

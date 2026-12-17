@@ -1040,7 +1040,8 @@ class AuthService:
         return await self._unlock_key(key)
 
     def lock(self) -> None:
-        """Lock the app, clearing the encryption key from memory."""
+        from services.chat_session import invalidate
+        invalidate()
         crypto.lock()
         if self._config.encryption_enabled:
             self._state = AuthState.LOCKED

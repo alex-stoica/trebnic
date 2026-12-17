@@ -133,8 +133,9 @@ class TrebnicApp:
         elif e.state in (ft.AppLifecycleState.INACTIVE, ft.AppLifecycleState.HIDE,
                          ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.DETACH):
             if e.state != ft.AppLifecycleState.INACTIVE and (voice := getattr(self, 'voice_input', None)):
-                await voice.cancel()
-            await self.note_editor_view.flush_draft()
+                await asyncio.gather(voice.cancel(), self.note_editor_view.flush_draft())
+            else:
+                await self.note_editor_view.flush_draft()
 
     async def _cleanup(self) -> None:
         """Clean up all resources."""
@@ -153,6 +154,8 @@ class TrebnicApp:
             self.stats_page.cleanup()
 
         await self.note_editor_view.finish_editing()
+        from services.chat_session import invalidate
+        invalidate()
         await self.chatgpt_bridge.close()
         await self.timer_svc.wait_closed()
         try:
@@ -405,6 +408,8 @@ class TrebnicApp:
                 return
         if voice := getattr(self, 'voice_input', None):
             await voice.cancel()
+        if self.state.current_page != PageType.CHAT and getattr(getattr(self, "chat_view", None), "_messages", None):
+            self.chat_view._reset_conversation()
         if self.state.current_page != PageType.NOTE_EDITOR:
             self.state.editing_note_date = None
 

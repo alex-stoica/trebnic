@@ -94,6 +94,37 @@ async def test_switching_fields_cancels_the_previous_session(chat):
     assert chat.voice.field is None
 
 
+async def test_key_rotation_cancels_pending_tool_request(services, monkeypatch):
+    from services import claude_service as cs
+
+    started = asyncio.Event()
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    monkeypatch.setattr(cs.httpx, "AsyncClient", lambda **kw: client)
+
+    async def delayed(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return Mock(json=lambda: {"stop_reason": "tool_use", "content": [
+                {"type": "tool_use", "name": "get_tasks", "id": "request", "input": {}}
+            ]})
+
+    client.post.side_effect = delayed
+    service = cs.ClaudeService(Mock())
+    service._execute_tool = AsyncMock()
+    await cs.save_api_key("A")
+    request = asyncio.create_task(service.chat([], services.state))
+    await asyncio.wait_for(started.wait(), 2)
+    await cs.save_api_key("B")
+    await cs.save_api_key("A")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(request, 2)
+    service._execute_tool.assert_not_awaited()
+    client.post.assert_awaited_once()
+
+
 async def test_reopening_chat_discards_pending_reply(chat):
     pending = asyncio.get_running_loop().create_future()
     chat.claude_service.chat = lambda *_: pending
