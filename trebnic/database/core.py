@@ -5,7 +5,7 @@ import sqlite3
 import logging
 import threading
 from calendar import monthrange
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from datetime import date, datetime, timedelta
 from typing import Optional, Any, AsyncIterator
 
@@ -502,6 +502,13 @@ class DatabaseCore:
             except (TypeError, ValueError):
                 pass
             return {"status": "uncertain", "error": "Check the task before retrying."}
+
+    @asynccontextmanager
+    async def guard_generation(self, expected):
+        async with nullcontext() if self._command_owner is asyncio.current_task() else self.generation_lock:
+            if expected != self.data_generation:
+                raise DatabaseError("Data replaced. Reload the task.")
+            yield
 
     @asynccontextmanager
     async def atomic(self):

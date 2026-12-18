@@ -62,8 +62,8 @@ class DataOpsMixin:
 
                 settings: Dict[str, Any] = {}
                 async with conn.execute(
-                    "SELECT key, value FROM settings WHERE key NOT GLOB 'remote_command:*' AND key NOT IN (?,?,?,?,?,?)",
-                    (*LOCAL_CREDENTIALS, DATA_GENERATION_SETTING, ALARM_GENERATION_SETTING, *ALARM_ID_SETTINGS),
+                    "SELECT key, value FROM settings WHERE key NOT GLOB 'remote_command:*' AND key NOT IN (?,?,?,?,?,?,?)",
+                    (*LOCAL_CREDENTIALS, "feedback_email", DATA_GENERATION_SETTING, ALARM_GENERATION_SETTING, *ALARM_ID_SETTINGS),
                 ) as cur:
                     for r in await cur.fetchall():
                         settings[r["key"]] = json.loads(r["value"])
@@ -201,7 +201,7 @@ class DataOpsMixin:
             auth.SETTING_ENCRYPTION_ENABLED, auth.SETTING_ENCRYPTION_SALT, auth.SETTING_KEY_VERIFICATION,
             auth.SETTING_KDF_METHOD, auth.SETTING_PASSKEY_ENABLED, auth.SETTING_BIOMETRIC_WRAPPED_KEY,
             auth.SETTING_BIOMETRIC_SALT, auth.SETTING_FIELDS_MIGRATED, *LOCAL_CREDENTIALS,
-            DATA_GENERATION_SETTING, ALARM_GENERATION_SETTING, *ALARM_ID_SETTINGS,
+            "feedback_email", DATA_GENERATION_SETTING, ALARM_GENERATION_SETTING, *ALARM_ID_SETTINGS,
         )
         crypto = registry.get(Services.CRYPTO)
         prepared_key = crypto.raw_key if crypto is not None else None

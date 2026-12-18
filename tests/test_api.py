@@ -200,6 +200,22 @@ class TestAddCompletedTask:
 # ===========================================================================
 
 class TestDeleteTask:
+    @pytest.mark.parametrize("series", [False, True])
+    async def test_old_delete_cannot_remove_restored_hours(self, api, services, series):
+        task = await api.add_task("Before")
+        await api.log_time(task, 900)
+        backup = await db.export_all()
+        backup["tasks"][0]["title"] = "Restored"
+        delete = services.task.delete_all_recurring_tasks if series else api.delete_task
+        queued = delete(task)
+        await db.import_all(backup["projects"], backup["tasks"], backup["time_entries"], [], {})
+        await services.task.reload_state_async()
+        with pytest.raises(DatabaseError, match="replaced"):
+            await queued
+        restored = await db.load_task_by_id(task.id)
+        assert restored["title"] == "Restored" and restored["spent_seconds"] == 900
+        assert len(await api.get_time_entries(task.id)) == 1
+
     async def test_delete_removes_from_state(self, api: TrebnicAPI):
         task = await api.add_task("Throwaway")
         await api.delete_task(task)

@@ -23,6 +23,16 @@ async def test_unrelated_json_cannot_replace_data(data):
     profile.snack.show.assert_called_once()
 
 
+async def test_restore_keeps_feedback_configuration_local(services):
+    await db.set_setting("resend_api_key", "device-key")
+    await db.set_setting("feedback_email", "device@example.invalid")
+    settings = (await db.export_all())["settings"]
+    assert "feedback_email" not in settings and "resend_api_key" not in settings
+    await db.import_all([], [], [], [], {"feedback_email": "other@example.invalid", "resend_api_key": "old"})
+    assert await db.get_setting("feedback_email") == "device@example.invalid"
+    assert await db.feedback_key() == "device-key"
+
+
 async def test_unsuccessful_restore_preserves_existing_data(services):
     task = await services.task.add_task("Example")
     with pytest.raises(DatabaseError):

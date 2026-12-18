@@ -71,6 +71,8 @@ class Task:
     created_at: Optional[datetime] = None
 
     def __post_init__(self):
+        from database import db
+        self.data_generation = db.data_generation
         if (self.recurrent and self.recurrence_frequency == RecurrenceFrequency.MONTHS
                 and not self.recurrence_from_completion and isinstance(self.due_date, date)
                 and self.recurrence_month_day is None):

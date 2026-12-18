@@ -191,8 +191,9 @@ class NoteEditorView:
     async def finish_editing(self) -> bool:
         field = self._note_field
         if self.voice.field is self._refine_field:
-            saved, _ = await asyncio.gather(self._save_draft(field, leaving=True), self.voice.cancel())
-            return saved
+            saved, _ = await asyncio.gather(self._save_draft(field), self.voice.cancel())
+            if not saved:
+                return False
         return await self._save_draft(field, leaving=True)
 
     async def _save_draft(self, field: Optional[ft.TextField], *, leaving: bool = False) -> bool:

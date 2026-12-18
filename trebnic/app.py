@@ -397,24 +397,36 @@ class TrebnicApp:
     async def update_content(self) -> None:
         """Update the main content area based on current state."""
         editor = getattr(self, "note_editor_view", None)
-        if editor is not None and editor.note_date is not None:
-            if self.state.current_page == PageType.NOTE_EDITOR and self.state.editing_note_date == editor.note_date:
+        destination = self.state.current_page
+        if (editor is not None and editor.note_date is not None and destination == PageType.NOTE_EDITOR
+                and self.state.editing_note_date == editor.note_date):
+            return
+        if voice := getattr(self, 'voice_input', None):
+            await voice.cancel()
+        if destination in (PageType.PROFILE, PageType.TIME_ENTRIES, PageType.CHAT):
+            await self.service.ensure_history()
+        if destination == PageType.PROFILE:
+            await notification_service.check_exact_access(reschedule=True)
+        calendar = destination == PageType.TASKS and self.state.selected_nav == NavItem.CALENDAR
+        if calendar:
+            content = await self._refresh_state_and_build_calendar()
+            if content is None:
                 return
+        if self.state.current_page != destination:
+            return
+
+        leaving_editor = editor is not None and editor.note_date is not None
+        if leaving_editor:
             if not await editor.finish_editing():
                 self.state.current_page = PageType.NOTE_EDITOR
                 self.state.editing_note_date = editor.note_date
                 self.state.selected_nav = NavItem.NOTES
                 self.nav_manager.update_nav()
                 return
-        if voice := getattr(self, 'voice_input', None):
-            await voice.cancel()
         if self.state.current_page != PageType.CHAT and getattr(getattr(self, "chat_view", None), "_messages", None):
             self.chat_view._reset_conversation()
         if self.state.current_page != PageType.NOTE_EDITOR:
             self.state.editing_note_date = None
-
-        if self.state.current_page in (PageType.PROFILE, PageType.TIME_ENTRIES, PageType.CHAT):
-            await self.service.ensure_history()
 
         if self.state.current_page != PageType.TASKS or self.state.selected_nav == NavItem.CALENDAR:
             self.tasks_view.release()
@@ -422,9 +434,6 @@ class TrebnicApp:
         if self.state.current_page == PageType.CHAT:
             self.page_content.content = self.chat_view.build()
         elif self.state.current_page == PageType.PROFILE:
-            await notification_service.check_exact_access(reschedule=True)
-            if self.state.current_page != PageType.PROFILE:
-                return
             self.page_content.content = self.profile_page.build()
         elif self.state.current_page == PageType.HELP:
             self.page_content.content = self.help_page.build()
@@ -438,13 +447,15 @@ class TrebnicApp:
             if editor.note_date is None:
                 self.page_content.content = editor.build()
                 editor.refresh()
-        elif self.state.selected_nav == NavItem.CALENDAR:
-            await self._refresh_state_and_build_calendar()
+        elif calendar:
+            self.page_content.content = content
         elif self.state.current_page == PageType.NOTES:
             self.page_content.content = self.notes_view.build()
             self.notes_view.refresh()
         else:
             self.page_content.content = self.tasks_view.build()
+            if leaving_editor:
+                self.page.update()
             await self.tasks_view._refresh_async()
             return
 
@@ -455,7 +466,7 @@ class TrebnicApp:
             self.page_content.content.expand = True
         self.page.update()
 
-    async def _refresh_state_and_build_calendar(self) -> None:
+    async def _refresh_state_and_build_calendar(self) -> ft.Control | None:
         """Load the visible window."""
         request = self._calendar_request = object()
         start, end = self.calendar_view.get_visible_range()
@@ -466,7 +477,7 @@ class TrebnicApp:
         if (self._calendar_request is request and self.state.current_page == PageType.TASKS
                 and self.state.selected_nav == NavItem.CALENDAR
                 and self.calendar_view.get_visible_range() == (start, end)):
-            self.page_content.content = self.calendar_view.build(window)
+            return self.calendar_view.build(window)
 
     def _on_profile_click(self, e: ft.ControlEvent) -> None:
         """Handle profile menu item click."""

@@ -42,6 +42,24 @@ async def test_encrypted_plan_removes_old_details_before_failed_replacement(alar
     assert '"private": true' in call["payload"] and not call.get("actions")
 
 
+async def test_lock_clears_displayed_details_even_when_reusing_id(alarms):
+    native = alarms._flet_notifications
+    native.get_active_notifications.return_value = [
+        {"id": 9000, "title": "Private"}, {"id": 23, "channel_id": "trebnic_reminders"}, {"id": 7301},
+    ]
+    native.get_pending_notifications.return_value = [{"id": 9000, "payload": '{"private":true}'}]
+    native.schedule_notification.return_value = "ok"
+    alarms.set_lock_state_provider(lambda: True)
+
+    async def plan(state):
+        await alarms._plan_alarm(9000, "Private", "Text", datetime.now() + timedelta(hours=1), 5)
+
+    alarms._schedule_android_digests = plan
+    assert await alarms._schedule_all_digests()
+    assert [call.args[0] for call in native.cancel.await_args_list] == [23, 9000]
+    assert "Private" not in str(native.schedule_notification.await_args)
+
+
 async def test_near_overflow_replaces_last_slot_with_summary(alarms, monkeypatch):
     monkeypatch.setattr("services.notification_service._ALARM_BUDGET", 2)
     when = datetime.now() + timedelta(hours=1)

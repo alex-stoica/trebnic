@@ -139,6 +139,7 @@ class NotificationService:
         self._urgent_overflow = 0
         self._alarm_receipts = {}
         self._pending_payloads = {}
+        self._active_reminders = {}
         self._dated_window = None
 
         self._initialized = True
@@ -1109,7 +1110,9 @@ class NotificationService:
                 managed = set(_FIXED_ALARM_IDS)
                 for key in _ALARM_KEYS:
                     managed.update(await db.get_setting(key, []))
-                for nid, raw in list(self._pending_payloads.items()):
+                remove = {nid for nid, channel in self._active_reminders.items()
+                          if nid in managed or channel in ("trebnic_reminders", "trebnic_task_nudges", "trebnic_reading")}
+                for nid, raw in self._pending_payloads.items():
                     if nid not in managed:
                         continue
                     try:
@@ -1117,11 +1120,13 @@ class NotificationService:
                     except (TypeError, ValueError):
                         data = {}
                     if not isinstance(data, dict) or data.get("private") is not True:
-                        if not await self._cancel_extension_notification(nid):
-                            self._failed_ids.add(nid)
-                        else:
-                            self._pending_payloads.pop(nid, None)
-                            present.discard(nid)
+                        remove.add(nid)
+                for nid in sorted(remove):
+                    if not await self._cancel_extension_notification(nid):
+                        self._failed_ids.add(nid)
+                    else:
+                        self._pending_payloads.pop(nid, None)
+                        present.discard(nid)
             self._alarm_plan = []
             self._deferred_alarms = 0
             if self._is_notifications_enabled():
@@ -1153,6 +1158,7 @@ class NotificationService:
                 nid: receipt for nid, receipt in self._alarm_receipts.items() if nid in self._scheduled_ids
             }
             self._pending_payloads.clear()
+            self._active_reminders.clear()
             self._alarm_plan = None
             self._dated_window = None
             self._scheduled_ids = None
@@ -1169,6 +1175,10 @@ class NotificationService:
                 if not isinstance(item, dict) or type(item.get("id")) is not int:
                     raise NotificationError("Invalid notification ID")
                 ids.add(item["id"])
+        self._active_reminders = {
+            item["id"]: item.get("channel_id") for item in active
+            if item.get("title") != t("reminder_private") or item.get("body") != t("unlock_to_see_details")
+        }
         self._pending_payloads = {item["id"]: item.get("payload") for item in pending}
         return ids
 
@@ -1497,6 +1507,10 @@ class NotificationService:
                 kwargs["actions"] = actions
             result = await self._flet_notifications.show_notification(**kwargs)
             success = str(result).lower() == "ok"
+            if success and self._is_app_locked() and body != t("unlock_to_see_details"):
+                if not await self._cancel_extension_notification(nid):
+                    self.request_reschedule("locked_delivery", urgent=True)
+                return False
             logger.warning(f"[NOTIF] show_notification: id={nid}, success={success}")
             return success
         except NotificationError as e:

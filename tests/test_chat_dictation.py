@@ -62,6 +62,20 @@ async def test_late_result_after_send_leaves_next_message_empty(chat):
     assert chat._input_field.value == ""
 
 
+async def test_voice_focus_once_and_cancel_during_focus(chat, monkeypatch):
+    field = chat._input_field
+    monkeypatch.setattr(ft.TextField, "parent", property(lambda _: chat))
+    field.focus = AsyncMock()
+    await chat._on_mic_tap()
+    chat.emit("first")
+    chat.emit("first second", final=True)
+    field.focus.assert_awaited_once()
+    field.focus.side_effect = chat.voice.cancel
+    await chat._on_mic_tap()
+    chat.voice.service.dictate.assert_awaited_once()
+    assert chat.voice.field is None
+
+
 async def test_sending_during_mic_initialization_cancels_pending_listen(chat):
     initializing, ready = asyncio.Event(), asyncio.Event()
 

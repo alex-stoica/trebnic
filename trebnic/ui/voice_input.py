@@ -18,6 +18,7 @@ class VoiceInput:
         self.button = None
         self._ready = False
         self._generation = 0
+        self._stop_timer = None
 
     def _show_mic(self, active):
         if self.button is not None:
@@ -27,6 +28,9 @@ class VoiceInput:
                 self.button.update()
 
     def _clear(self):
+        if self._stop_timer is not None:
+            self._stop_timer.cancel()
+            self._stop_timer = None
         self._generation += 1
         self._show_mic(False)
         self.field = self.button = None
@@ -58,7 +62,11 @@ class VoiceInput:
         try:
             if self.field is field:
                 if self._ready:
+                    if self._stop_timer is not None:
+                        return
                     await self.service.stop()
+                    if self._generation == generation and self._stop_timer is None:
+                        self._stop_timer = asyncio.get_running_loop().call_later(3.5, self._clear)
                 else:
                     self._clear()
                 return
@@ -77,6 +85,10 @@ class VoiceInput:
                     self.snack.show(t("stt_not_available"), COLORS["danger"])
                     return
                 self._ready = True
+            if field.parent is not None:
+                await asyncio.wait_for(field.focus(), timeout=2)
+                if self._generation != generation or self._stop_timer is not None:
+                    return
             await self.service.dictate(field, continuous=False)
         except Exception as exc:
             if self._generation == generation:

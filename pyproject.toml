@@ -1,6 +1,6 @@
 [project]
 name = "trebnic"
-version = "0.3.9"
+version = "0.3.10"
 description = "Privacy-first task manager with timer tracking, recurring tasks, and calendar view"
 authors = [
     {name = "Alex Stoica"}
@@ -31,10 +31,10 @@ dependencies = [
     "python-dotenv>=1.2.1",
 
     "plyer>=2.1.0",
-    "flet-android-notifications (==0.16.0)",
-    "flet-android-background (==0.2.0)",
+    "flet-android-notifications (==0.16.1)",
+    "flet-android-background (==0.2.1)",
     "flet-stt==0.4.0",
-    "flet-circular-slider==0.9.0",
+    "flet-circular-slider @ https://github.com/alex-stoica/flet-circular-slider/releases/download/v0.9.1/flet_circular_slider-0.9.1-py3-none-any.whl#sha256=f0a4ef0e11b0e0d295840f3692c66969141c19629ffd17adbebfe07e845b5db1",
     "requests (>=2.32.5,<3.0.0)",
 ]
 
@@ -57,7 +57,7 @@ build-backend = "poetry.core.masonry.api"
 [tool.flet]
 org = "ai.stoica"
 product = "Trebnic"
-build_number = 13
+build_number = 14
 
 [tool.flet.app]
 module = "main"

@@ -463,11 +463,15 @@ class TaskService:
     async def delete_task(self, task: Task) -> None:
         """Delete a task from the database. UI should call refresh() after this."""
         if task.id:
-            async with self._finish_timer(task.id):
+            async with db.guard_generation(task.data_generation), self._finish_timer(task.id):
                 await db.delete_task(task.id)
 
     async def delete_all_recurring_tasks(self, task: Task) -> int:
         """Delete linked occurrences and return their count."""
+        async with db.guard_generation(task.data_generation):
+            return await self._delete_series(task)
+
+    async def _delete_series(self, task: Task) -> int:
         row = await db.load_task_by_id(task.id)
         if row is None:
             return 0
@@ -475,7 +479,8 @@ class TaskService:
         if task.series_id and task.series_id != series_id:
             return 0
         if series_id is None:
-            await self.delete_task(task)
+            async with self._finish_timer(task.id):
+                await db.delete_task(task.id)
             return 1
         timer = registry.get(Services.TIMER)
         if timer is not None:

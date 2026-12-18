@@ -178,6 +178,19 @@ async def test_note_save_starts_before_speech_cancellation_returns(app, voice_ed
         await finishing
 
 
+async def test_missing_voice_completion_releases_button(app, voice_editor):
+    await open_note(app, date.today())
+    voice = voice_editor.voice
+    await voice_editor._on_mic_tap()
+    button = voice.button
+    await voice_editor._on_mic_tap()
+    await asyncio.sleep(3.7)
+    assert voice.field is None and button.icon == ft.Icons.MIC
+    await voice_editor._on_mic_tap()
+    assert voice.field is voice_editor._refine_field
+    await voice.cancel()
+
+
 async def test_note_dictation_preserves_instruction_across_sessions(app, voice_editor, monkeypatch):
     editor = voice_editor
     day = date.today()
@@ -282,6 +295,22 @@ async def test_deleting_edited_past_note_preserves_today(app):
     assert app.state.current_page is PageType.NOTES
     assert await app.notes.get_note(past) is None
     assert (await app.notes.get_note(today)).content == "Today"
+
+
+async def test_profile_keeps_last_edit_during_loading(app, monkeypatch):
+    day = date.today()
+    field = await open_note(app, day)
+    field.value = "First"
+
+    async def load():
+        field.value = "Last"
+        await field.on_change(SimpleNamespace(control=field))
+
+    monkeypatch.setattr(app.service, "ensure_history", load)
+    TrebnicApp._on_profile_click(app, None)
+    await drain(app)
+    assert app.state.current_page is PageType.PROFILE
+    assert (await app.notes.get_note(day)).content == "Last"
 
 
 @pytest.mark.parametrize("destination", [PageType.NOTES, PageType.PROFILE])
