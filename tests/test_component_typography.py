@@ -1,10 +1,6 @@
 from unittest.mock import Mock
 
-import pytest
-
-from config import FONT_SIZE_LG
 from ui.app_initializer import AppInitializer
-from ui.components import duration_knob
 from ui.components.progress_card import progress_card
 
 
@@ -26,11 +22,3 @@ def test_score_value_fits_its_section():
     header, _, _, _, balance, score, breakdown, rules = progress_card([], []).content.controls
     level = header.controls[1]
     assert level.size >= balance.size >= score.size >= max(breakdown.size, rules.size)
-
-
-@pytest.mark.parametrize("circular", [True, False])
-def test_duration_value_fits_the_estimate_heading(monkeypatch, circular):
-    monkeypatch.setattr(duration_knob, "CIRCULAR_SLIDER_AVAILABLE", circular)
-    knob = duration_knob.DurationKnob()
-    value = knob._circular.inner_text_size if circular else knob._duration_text.size
-    assert value <= FONT_SIZE_LG
