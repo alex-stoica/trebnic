@@ -105,7 +105,6 @@ class TaskService:
             state.tasks, state.done_tasks = await TaskService._read_history()
 
         state.default_estimated_minutes = await db.get_setting("default_estimated_minutes", 15)
-        state.email_weekly_stats = await db.get_setting("email_weekly_stats", False)
         state.language = await db.get_setting("language", "en")
         set_language(state.language)
         state.color_scheme = normalize_color_scheme(await db.get_setting("color_scheme"))
@@ -190,7 +189,6 @@ class TaskService:
     def _copy_loaded_settings(self, new_state: AppState) -> None:
         """Copy non-list state loaded from the DB into the live AppState object."""
         self.state.default_estimated_minutes = new_state.default_estimated_minutes
-        self.state.email_weekly_stats = new_state.email_weekly_stats
         self.state.reading_suggestions_enabled = new_state.reading_suggestions_enabled
         self.state.language = new_state.language
         set_language(new_state.language)
@@ -430,35 +428,66 @@ class TaskService:
         return Task.from_dict(successor) if successor is not None else None
 
     @staticmethod
-    def _next_occurrence(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _next_occurrence(row: Dict[str, Any], *, as_of=None) -> Optional[Dict[str, Any]]:
         if not row["recurrent"]:
             return None
         task = Task.from_dict(row)
         if task.recurrence_from_completion:
             next_date = calculate_next_recurrence_from_date(task, task.completed_at.date())
         else:
-            next_date = calculate_next_recurrence(task)
+            next_date = calculate_next_recurrence(task, as_of)
         return task.create_next_occurrence(next_date).to_dict() if next_date else None
-
-    def _filter_recurring_tasks_for_today(self, tasks: List[Task], today: date) -> List[Task]:
-        """Apply weekday restrictions only to overdue occurrences."""
-        return [
-            task for task in tasks
-            if not task.recurrent or not task.recurrence_weekdays
-            or task.due_date is None or task.due_date >= today
-            or today.weekday() in task.recurrence_weekdays
-        ]
 
     async def uncomplete_task(self, task: Task) -> bool:
         """Mark a completed task as not done. UI should call refresh() after this."""
-        row = await db.load_task_by_id(task.id)
-        if row is None or not row["is_done"]:
-            return False
-
         data = {"id": task.id, "is_done": 0, "is_failed": 0, "completed_at": None}
-        await db.save_task(data, expected={"is_done": 1})
+        removed = None
+        async with db.guard_generation(task.data_generation), db.atomic() as conn:
+            row = await db.load_task_by_id(task.id)
+            if row is None or not row["is_done"]:
+                return False
+            if row["series_id"]:
+                later = await conn.execute_fetchall(
+                    "SELECT id, is_done FROM tasks WHERE series_id=? AND (id>? OR (is_done=0 AND id<>?))",
+                    (row["series_id"], task.id, task.id),
+                )
+                if later:
+                    if len(later) != 1 or later[0]["is_done"] or later[0]["id"] < task.id:
+                        return False
+                    child = Task.from_dict(await db.load_task_by_id(later[0]["id"]))
+                    if not row["completed_at"]:
+                        return False
+                    created = child.created_at or row["completed_at"]
+                    candidate = self._next_occurrence(row, as_of=created.date())
+                    timer = registry.get(Services.TIMER)
+                    if (not candidate or child.saved_metadata != Task.from_dict(candidate).saved_metadata
+                            or child.spent_seconds or child.postponements
+                            or (timer and timer.running and timer.active_task.id == child.id)
+                            or await db.load_time_entries_for_task(child.id)):
+                        return False
+                    await db.delete_task(child.id)
+                    removed = child
+            await db.save_task(data, expected={"is_done": 1})
+        if removed:
+            self._sm.remove_task_from_any(removed)
+            event_bus.emit(AppEvent.TASK_DELETED, removed)
         self._sync_task(task, data)
         return True
+
+    async def delete_for_undo(self, task: Task, *, series=False):
+        async with db.guard_generation(task.data_generation):
+            if series and task.series_id:
+                timer = registry.get(Services.TIMER)
+                if timer:
+                    ids = await db.recurring_task_ids(task.series_id)
+                    await timer.finish_matching(lambda active: active.id in ids)
+                return await db.delete_with_undo(task.id, task.series_id)
+            async with self._finish_timer(task.id):
+                return await db.delete_with_undo(task.id)
+
+    async def restore_deleted(self, snapshot):
+        await db.restore_deleted(snapshot)
+        await self.refresh_state_tasks()
 
     async def delete_task(self, task: Task) -> None:
         """Delete a task from the database. UI should call refresh() after this."""
@@ -507,8 +536,12 @@ class TaskService:
         data["id"] = await db.save_task(data)
         return Task.from_dict(data)
 
+    @staticmethod
+    def postponed_date(due_date: Optional[date]) -> date:
+        return max(due_date or date.min, date.today()) + timedelta(days=1)
+
     async def postpone_task(self, task: Task) -> Optional[date]:
-        due_date = (task.due_date or date.today()) + timedelta(days=1)
+        due_date = self.postponed_date(task.due_date)
         if task.id is None:
             if task.due_date is not None or not task.reading_since:
                 await self.set_task_due_date(task, due_date)
@@ -616,10 +649,7 @@ class TaskService:
         pending = [Task.from_dict(d) for d in pending_dicts]
         done = [Task.from_dict(d) for d in done_dicts]
 
-        if nav == NavItem.TODAY and self.state.task_filter == TaskFilter.TODAY:
-            pending = self._filter_recurring_tasks_for_today(pending, today)
-
-        return pending, sorted(done, key=lambda x: x.id or 0, reverse=True)
+        return pending, done
 
     async def reset(self) -> None:
         """Reset database to default state."""

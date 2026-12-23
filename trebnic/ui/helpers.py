@@ -148,13 +148,19 @@ class SnackService:
         action_label: Optional[str] = None,
         on_action: Optional[Callable] = None,
     ) -> None:
-        self.snack.open = False
+        previous = self.snack
+        previous.open = False
+        previous.on_action = None
         foreground = COLORS["on_accent"] if color == COLORS["accent"] else COLORS["white"]
-        self.snack.content = ft.Text(message, color=foreground)
-        self.snack.bgcolor = color or COLORS["card"]
-        # Optional action button (e.g. "Add time" after completing a task).
-        self.snack.action = action_label
-        self.snack.on_action = (lambda e: on_action()) if on_action else None
-        self.snack.open = True
+        self.snack = ft.SnackBar(
+            content=ft.Text(message, color=foreground),
+            bgcolor=color or COLORS["card"],
+            duration=6000 if on_action else SNACK_DURATION_MS,
+            persist=False,
+            action=action_label,
+            on_action=(lambda e: on_action()) if on_action else None,
+            open=True,
+        )
+        self.page.overlay[self.page.overlay.index(previous)] = self.snack
         if update:
             self.page.update()

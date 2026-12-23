@@ -110,8 +110,11 @@ async def test_concurrent_and_retried_completion_creates_one_successor(services)
     child, = [value for value in results if value is not None]
     assert child.series_id == task.series_id
     assert await services.task.uncomplete_task(task)
+    assert [r["id"] for r in await db.load_tasks()] == [task.id]
+    child = await services.task.complete_task(task)
     await services.task.rename_task(child, "Renamed")
-    assert await services.task.complete_task(task) is None
+    assert not await services.task.uncomplete_task(task)
+    assert (await db.load_task_by_id(child.id))["title"] == "Renamed"
     assert len(await db.load_tasks()) == 2
 
 

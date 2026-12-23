@@ -90,19 +90,25 @@ def _has_recurrence_ended(next_date: date, task: Task) -> bool:
     return next_date > task.recurrence_end_date
 
 
-def calculate_next_recurrence(task: Task) -> Optional[date]:
+def calculate_next_recurrence(task: Task, as_of: Optional[date] = None) -> Optional[date]:
     if not task.recurrent:
         return None
     if not task.due_date:
         return None
 
-    next_date = _calculate_by_frequency(
-        base=task.due_date,
-        frequency=task.recurrence_frequency,
-        interval=task.recurrence_interval,
-        weekdays=task.recurrence_weekdays,
-        month_day=task.recurrence_month_day,
-    )
+    base = task.due_date
+    today = as_of or date.today()
+    interval = max(1, task.recurrence_interval)
+    if task.recurrence_frequency == RecurrenceFrequency.DAYS and base < today:
+        base += timedelta(days=(today - base).days // interval * interval)
+    while True:
+        next_date = _calculate_by_frequency(
+            base, task.recurrence_frequency, interval,
+            task.recurrence_weekdays, task.recurrence_month_day,
+        )
+        if next_date > today:
+            break
+        base = next_date
 
     if _has_recurrence_ended(next_date, task):
         return None

@@ -62,8 +62,9 @@ async def test_postponed_recurrence_visible_on_actual_due_date(services):
     await api.set_recurrence(task, RecurrenceFrequency.WEEKS, weekdays=[yesterday.weekday()])
     await api.set_due_date(task, yesterday)
     pending, _ = await services.task.get_filtered_tasks(nav=NavItem.TODAY)
-    assert task.id not in {item.id for item in pending}
-    assert await api.postpone_task(task) == today
+    assert task.id in {item.id for item in pending}
+    assert await api.postpone_task(task) == today + timedelta(days=1)
+    await api.set_due_date(task, today)
     pending, _ = await services.task.get_filtered_tasks(nav=NavItem.TODAY)
     assert [item.id for item in pending] == [task.id]
     assert pending[0].recurrence_weekdays == [yesterday.weekday()]

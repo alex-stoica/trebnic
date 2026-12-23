@@ -2,7 +2,7 @@ import asyncio
 import json
 import sqlite3
 from contextlib import asynccontextmanager, nullcontext
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import database
@@ -118,7 +118,7 @@ async def apply_task_action(action, payload, *, live, foreground=False):
                 successor = await db._finish_occurrence(conn, task, previous, datetime.now(), False, TaskService._next_occurrence)
                 result = "done"
             else:
-                task["due_date"] = (task["due_date"] or date.today()) + timedelta(days=1)
+                task["due_date"] = TaskService.postponed_date(task["due_date"])
                 await db._save_task(conn, task, previous)
                 result = "postponed"
         if live:

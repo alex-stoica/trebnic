@@ -33,7 +33,9 @@ async def test_reminder_survives_edits_export_and_next_occurrence(services):
     assert next_task.reminder_weekdays == [1, 3, 5]
     assert next_task.spent_seconds == 0
     assert NotificationService._custom_reminder_trigger(next_task, date(2026, 11, 19)) is None
-    assert NotificationService._custom_reminder_trigger(next_task, date(2026, 11, 24)) == datetime(2026, 11, 24, 19)
+    tuesday = next_task.due_date - timedelta(days=5)
+    assert next_task.due_date > date.today()
+    assert NotificationService._custom_reminder_trigger(next_task, tuesday) == datetime.combine(tuesday, datetime.min.time()).replace(hour=19)
 
 
 def test_evening_and_weekday_schedule():

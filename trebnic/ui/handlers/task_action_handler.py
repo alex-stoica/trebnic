@@ -212,6 +212,8 @@ class TaskActionHandler:
             if await self._service.uncomplete_task(task):
                 event_bus.emit(AppEvent.TASK_UNCOMPLETED, task)
                 self._refresh_ui()
+            elif task.recurrent:
+                self._snack.show(t("series_conflict"))
 
         self._page.run_task(_uncomplete)
 
@@ -258,21 +260,33 @@ class TaskActionHandler:
                 on_delete_all=self._do_delete_all_recurring,
             )
         else:
-            # Irreversible (cascades to time entries) — confirm first.
             self._task_dialogs.confirm_delete(task, lambda: self._do_delete_single_task(task))
+
+    def _offer_undo(self, message, snapshot):
+        async def restore():
+            try:
+                await self._service.restore_deleted(snapshot)
+            except DatabaseError:
+                self._snack.show(t("undo_failed"), COLORS["danger"])
+                return
+            event_bus.emit(AppEvent.TASK_CREATED, self._state.get_task_by_id(snapshot.tasks[0]["id"]))
+            self._refresh_ui()
+
+        self._snack.show(message, COLORS["danger"], update=False, action_label=t("undo"),
+                         on_action=lambda: self._page.run_task(restore))
 
     def _do_delete_single_task(self, task: Task) -> None:
         """Delete a single task instance."""
         async def _delete() -> None:
             title = task.title
             try:
-                await self._service.delete_task(task)
+                snapshot = await self._service.delete_for_undo(task)
             except DatabaseError as e:
                 self._snack.show(t("failed_to_delete_task").format(error=e), COLORS["danger"])
                 return
 
             await asyncio.sleep(ANIMATION_DELAY)
-            self._snack.show(t("task_deleted_single").format(title=title), COLORS["danger"], update=False)
+            self._offer_undo(t("task_deleted_single").format(title=title), snapshot)
             self._refresh_ui()
             event_bus.emit(AppEvent.TASK_DELETED, task)
             self._page.update()
@@ -284,7 +298,8 @@ class TaskActionHandler:
         async def _delete() -> None:
             title = task.title
             try:
-                count = await self._service.delete_all_recurring_tasks(task)
+                snapshot = await self._service.delete_for_undo(task, series=True)
+                count = len(snapshot.tasks)
             except DatabaseError as e:
                 self._snack.show(t("failed_to_delete_tasks").format(error=e), COLORS["danger"])
                 return
@@ -294,7 +309,7 @@ class TaskActionHandler:
                 msg = t("deleted_one_occurrence").format(title=title)
             else:
                 msg = t("deleted_n_occurrences").format(count=count, title=title)
-            self._snack.show(msg, COLORS["danger"], update=False)
+            self._offer_undo(msg, snapshot)
             self._refresh_ui()
             event_bus.emit(AppEvent.TASK_DELETED, task)
             self._page.update()

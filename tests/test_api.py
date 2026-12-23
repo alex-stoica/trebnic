@@ -418,7 +418,7 @@ class TestPostponeTask:
     async def test_postpone_returns_new_date(self, api: TrebnicAPI):
         task = await api.add_task("Return check", due_date=date(2026, 3, 10))
         result = await api.postpone_task(task)
-        assert result == date(2026, 3, 11)
+        assert result == date.today() + timedelta(days=1)
 
     async def test_postpone_no_due_date_uses_today(self, api: TrebnicAPI):
         task = await api.add_task("No date")

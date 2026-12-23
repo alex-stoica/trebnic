@@ -2,7 +2,7 @@ import json
 import sqlite3
 import logging
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import NamedTuple, Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from config import RecurrenceFrequency
@@ -18,6 +18,13 @@ from database.helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class DeletedTasks(NamedTuple):
+    generation: int
+    verifier: Optional[str]
+    tasks: list[sqlite3.Row]
+    entries: list[sqlite3.Row]
 
 
 class TasksMixin:
@@ -212,6 +219,45 @@ class TasksMixin:
                      for stamp in (book["reading_since"], last_session) if stamp]
             return book["id"], _decrypt_field(book["title"], f"tasks.title:{book['id']}"), max(dates)
 
+    async def delete_with_undo(self, task_id, series_id=None):
+        async with self.atomic() as conn:
+            await require_write_key(conn)
+            verifier = await self.get_setting("encryption_key_hash")
+            if series_id:
+                rows = await conn.execute_fetchall("SELECT * FROM tasks WHERE series_id=?", (series_id,))
+            else:
+                rows = await conn.execute_fetchall("SELECT * FROM tasks WHERE id=?", (task_id,))
+            if not any(row["id"] == task_id for row in rows):
+                raise DatabaseError("Task changed")
+            entries = []
+            for row in rows:
+                entries.extend(await conn.execute_fetchall("SELECT * FROM time_entries WHERE task_id=?", (row["id"],)))
+                await self.delete_task(row["id"])
+            return DeletedTasks(self.data_generation, verifier, rows, entries)
+
+    async def restore_deleted(self, snapshot: DeletedTasks):
+        generation, verifier, tasks, entries = snapshot
+        try:
+            async with self.guard_generation(generation), self.atomic() as conn:
+                await require_write_key(conn)
+                if await self.get_setting("encryption_key_hash") != verifier:
+                    raise DatabaseError("Encryption changed")
+                for row in tasks:
+                    if row["project_id"] and not await conn.execute_fetchall(
+                        "SELECT 1 FROM projects WHERE id=?", (row["project_id"],)
+                    ):
+                        raise DatabaseError("Project changed")
+                    if row["series_id"] and not row["is_done"] and await conn.execute_fetchall(
+                        "SELECT 1 FROM tasks WHERE series_id=? AND is_done=0", (row["series_id"],)
+                    ):
+                        raise DatabaseError("Series changed")
+                for table, rows in (("tasks", tasks), ("time_entries", entries)):
+                    if rows:
+                        placeholders = ",".join("?" * len(rows[0]))
+                        await conn.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+        except sqlite3.Error as exc:
+            raise DatabaseError("Cannot restore deleted task") from exc
+
     async def delete_task(self, task_id: int) -> None:
         try:
             async with self._transaction() as conn:
@@ -400,7 +446,8 @@ class TasksMixin:
                     rows = await conn.execute_fetchall(query, (*params, limit, page_offset))
                 return [_deserialize_task_row(r) for r in rows if r["id"] is not None], rows[0]["total"]
 
-            query = f"SELECT * FROM tasks WHERE {where_clause} ORDER BY sort_order, id"
+            order = "COALESCE(completed_at, due_date, created_at) DESC, id DESC" if is_done else "sort_order, id"
+            query = f"SELECT * FROM tasks WHERE {where_clause} ORDER BY {order}"
 
             if limit is not None:
                 query += " LIMIT ?"

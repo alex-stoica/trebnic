@@ -619,7 +619,7 @@ class TasksView:
             icon, title, subtitle = self._get_empty_state_content()
             trim = MOBILE_VERTICAL_TRIM if self.state.is_mobile and icon == ft.Icons.CHECK_CIRCLE_OUTLINE else 0
             self.empty_state.padding.top = PADDING_4XL - trim
-            self._empty_icon.name = icon
+            self._empty_icon.icon = icon
             self._empty_title.value = title
             self._empty_subtitle.value = subtitle
 
@@ -694,7 +694,7 @@ class TasksView:
         # Update empty state text (context-dependent, refresh will set the right values)
         if self.empty_state.visible:
             icon, title, subtitle = self._get_empty_state_content()
-            self._empty_icon.name = icon
+            self._empty_icon.icon = icon
             self._empty_title.value = title
             self._empty_subtitle.value = subtitle
 

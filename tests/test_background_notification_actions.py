@@ -17,6 +17,12 @@ def event(task, action):
                                    "due_date": task.due_date.isoformat(), "action_token": uuid4().hex})}
 
 
+async def test_overdue_postpone_from_notification(services):
+    task = await TrebnicAPI(services).add_task("Late", due_date=date.today() - timedelta(days=10))
+    assert await apply_action(event(task, "task_postpone_1d")) == "postponed"
+    assert (await db.load_task_by_id(task.id))["due_date"] == date.today() + timedelta(days=1)
+
+
 async def test_two_deliveries_postpone_only_once(services):
     task = await TrebnicAPI(services).add_task("postpone", estimated_seconds=600, due_date=date.today())
     tap = event(task, "task_postpone_1d")
