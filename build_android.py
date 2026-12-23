@@ -10,7 +10,7 @@ from flet_cli.commands.build import Command
 
 
 REQUIRED_EXTENSIONS = {
-    "flet_android_background", "flet_android_notifications", "flet_circular_slider",
+    "flet_android_background", "flet_android_notifications",
     "flet_movable", "flet_stt", "flet_secure_storage",
 }
 

@@ -1,6 +1,6 @@
 [project]
 name = "trebnic"
-version = "0.3.10"
+version = "0.4.0"
 description = "Privacy-first task manager with timer tracking, recurring tasks, and calendar view"
 authors = [
     {name = "Alex Stoica"}
@@ -22,7 +22,7 @@ classifiers = [
 dependencies = [
     "flet (==1.1.4)",
     "flet-secure-storage (==1.1.4)",
-    "flet-movable==0.3.1",
+    "flet-movable==0.3.2",
     "msgpack>=1.2.4,<2",
     "aiosqlite>=0.19.0",
     "cryptography==50.0.2",
@@ -31,11 +31,9 @@ dependencies = [
     "python-dotenv>=1.2.1",
 
     "plyer>=2.1.0",
-    "flet-android-notifications (==0.16.1)",
-    "flet-android-background (==0.2.1)",
+    "flet-android-notifications (==0.16.2)",
+    "flet-android-background (==0.2.2)",
     "flet-stt==0.4.0",
-    "flet-circular-slider @ https://github.com/alex-stoica/flet-circular-slider/releases/download/v0.9.1/flet_circular_slider-0.9.1-py3-none-any.whl#sha256=f0a4ef0e11b0e0d295840f3692c66969141c19629ffd17adbebfe07e845b5db1",
-    "requests (>=2.32.5,<3.0.0)",
 ]
 
 [project.optional-dependencies]
@@ -57,7 +55,7 @@ build-backend = "poetry.core.masonry.api"
 [tool.flet]
 org = "ai.stoica"
 product = "Trebnic"
-build_number = 14
+build_number = 15
 
 [tool.flet.app]
 module = "main"
@@ -65,7 +63,7 @@ path = "trebnic"
 exclude = [
     "flet_android_notifications", ".env", ".env.*", "credentials.py", "storage",
     ".chatgpt-bridge.*", "*.db", "*.db-*", "*.sqlite*", "trebnic*backup*.json",
-    "cpy_files.py", "*.md",
+    "profile-avatar*", "*.md",
 ]
 
 [tool.flet.android.permission]

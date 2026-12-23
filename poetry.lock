@@ -252,9 +252,10 @@ files = [
 name = "charset-normalizer"
 version = "3.4.4"
 description = "The Real First Universal Charset Detector. Open, modern and actively maintained alternative to Chardet."
-optional = false
+optional = true
 python-versions = ">=3.7"
 groups = ["main"]
+markers = "extra == \"dev\""
 files = [
     {file = "charset_normalizer-3.4.4-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:e824f1492727fa856dd6eda4f7cee25f8518a12f3c4a56a74e8095695089cf6d"},
     {file = "charset_normalizer-3.4.4-cp310-cp310-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4bd5d4137d500351a30687c2d3971758aac9a19208fc110ccb9d7188fbe709e8"},
@@ -522,14 +523,14 @@ web = ["flet-web (==1.1.4)", "flet-web (==1.1.4)"]
 
 [[package]]
 name = "flet-android-background"
-version = "0.2.1"
+version = "0.2.2"
 description = "Headless Python jobs with WorkManager and foreground tasks for Flet Android"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_android_background-0.2.1-py3-none-any.whl", hash = "sha256:9a089b71430783efd1add8350ce9e5b54ee4f1cf1c78b26cf7fc3fde5ef95617"},
-    {file = "flet_android_background-0.2.1.tar.gz", hash = "sha256:f2aa7208ae2b924d687bcfede3688e9acd18ac52dbaea0375df81326b53f6756"},
+    {file = "flet_android_background-0.2.2-py3-none-any.whl", hash = "sha256:07e5f4129f5db268822278297b1886e6825a87b2f5d137985c39671f2b72c67d"},
+    {file = "flet_android_background-0.2.2.tar.gz", hash = "sha256:e3f7f5b3acb5bb5f432cf590c7b87d68c0a14366b91960f2070180186cc006f4"},
 ]
 
 [package.dependencies]
@@ -537,14 +538,14 @@ flet = ">=1.1.2,<2.0.0"
 
 [[package]]
 name = "flet-android-notifications"
-version = "0.16.1"
+version = "0.16.2"
 description = "Native local notifications for Flet apps (Android)"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "flet_android_notifications-0.16.1-py3-none-any.whl", hash = "sha256:59ba35590b2aba9f33ea9be3096b72fd9edb375a9d64baed3f67d2e9e13969c4"},
-    {file = "flet_android_notifications-0.16.1.tar.gz", hash = "sha256:cda51d47c0dd65e059f04360dff78e72896dc14ecfdee2922a5963f20eabbf55"},
+    {file = "flet_android_notifications-0.16.2-py3-none-any.whl", hash = "sha256:ae1f9abd647d6fb8ad02668d106404b799b8c11032d77ba054174e6626973e4a"},
+    {file = "flet_android_notifications-0.16.2.tar.gz", hash = "sha256:96f93b6fe598cce79251899ac215709babfadbe6fb6d2f196866452c46e68775"},
 ]
 
 [package.dependencies]
@@ -553,24 +554,6 @@ tzdata = "*"
 
 [package.extras]
 background = ["flet-android-background (>=0.1.0,<0.3)"]
-
-[[package]]
-name = "flet-circular-slider"
-version = "0.9.1"
-description = "Circular/radial slider control for Flet, wrapping sleek_circular_slider Flutter package"
-optional = false
-python-versions = ">=3.11"
-groups = ["main"]
-files = [
-    {file = "flet_circular_slider-0.9.1-py3-none-any.whl", hash = "sha256:f0a4ef0e11b0e0d295840f3692c66969141c19629ffd17adbebfe07e845b5db1"},
-]
-
-[package.dependencies]
-flet = ">=0.82.0,<2"
-
-[package.source]
-type = "url"
-url = "https://github.com/alex-stoica/flet-circular-slider/releases/download/v0.9.1/flet_circular_slider-0.9.1-py3-none-any.whl"
 
 [[package]]
 name = "flet-cli"
@@ -601,14 +584,14 @@ mcp = ["flet-mcp"]
 
 [[package]]
 name = "flet-movable"
-version = "0.3.1"
+version = "0.3.2"
 description = "Drag Flet controls within bounds, snap to a grid or dock to an edge"
 optional = false
 python-versions = ">=3.13"
 groups = ["main"]
 files = [
-    {file = "flet_movable-0.3.1-py3-none-any.whl", hash = "sha256:89a0be33af94371dfb4650e73da9b74532f28134d60c010277eac365758705d3"},
-    {file = "flet_movable-0.3.1.tar.gz", hash = "sha256:40f26abe848b4d4271553e5fd7aee06f49a4322e5debb7aa168722ac8513b590"},
+    {file = "flet_movable-0.3.2-py3-none-any.whl", hash = "sha256:a48c8d757bbebd64933bace4ed4e6f0303a5489ca609fefd80d22d25e26948cd"},
+    {file = "flet_movable-0.3.2.tar.gz", hash = "sha256:50e3ec8191d7738d384ceff687cbd9835c4f1457f932c4d13a94dfe8ecd999e3"},
 ]
 
 [package.dependencies]
@@ -1500,9 +1483,10 @@ six = ">=1.9.0"
 name = "requests"
 version = "2.34.2"
 description = "Python HTTP for Humans."
-optional = false
+optional = true
 python-versions = ">=3.10"
 groups = ["main"]
+markers = "extra == \"dev\""
 files = [
     {file = "requests-2.34.2-py3-none-any.whl", hash = "sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0"},
     {file = "requests-2.34.2.tar.gz", hash = "sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed"},
@@ -1661,9 +1645,10 @@ files = [
 name = "urllib3"
 version = "2.8.0"
 description = "HTTP library with thread-safe connection pooling, file post, and more."
-optional = false
+optional = true
 python-versions = ">=3.10"
 groups = ["main"]
+markers = "extra == \"dev\""
 files = [
     {file = "urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3"},
     {file = "urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63"},
@@ -1739,4 +1724,4 @@ dev = ["flet-cli", "pytest", "pytest-asyncio"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14"
-content-hash = "e07688092b9f2e774475f6d30e0ec6a017fd96c44a4e51c3fe1239a65a8c2b98"
+content-hash = "8650e0ce0405ec569cedad241476ade06a683abe71d5cece71ba7bff8cf8c71b"
