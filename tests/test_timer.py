@@ -91,6 +91,7 @@ async def settle():
 async def timer_env(monkeypatch):
     Clock.value = datetime.now() - timedelta(hours=2)
     monkeypatch.setattr("services.timer.datetime", Clock)
+    monkeypatch.setattr("services.timer.clock.seconds", lambda: Clock.value.timestamp())
     event_bus.clear()
     store, cache, timer = Store(), Mock(), TimerService()
     jobs, events = [], []
@@ -481,6 +482,7 @@ async def test_unsaved_task_is_rejected(timer_env):
 async def test_real_database_tracks_and_recovers_canonical_totals(services, monkeypatch):
     Clock.value = datetime.now() - timedelta(hours=2)
     monkeypatch.setattr("services.timer.datetime", Clock)
+    monkeypatch.setattr("services.timer.clock.seconds", lambda: Clock.value.timestamp())
     api = TrebnicAPI(services)
     item = await api.add_task("Timer database regression")
     timer = services.timer
@@ -521,6 +523,7 @@ def handle_notification(monkeypatch):
 def notification_timer(services, monkeypatch):
     Clock.value = datetime.now() - timedelta(hours=1)
     monkeypatch.setattr("services.timer.datetime", Clock)
+    monkeypatch.setattr("services.timer.clock.seconds", lambda: Clock.value.timestamp())
     timer = services.timer
     timer.inject_dependencies(services.time_entry, services.task, lambda fn: asyncio.create_task(fn()))
     return timer
@@ -800,3 +803,19 @@ async def test_local_completion_rollback_keeps_timer(services, notification_time
     finally:
         notification_timer.stop()
         await notification_timer.wait_closed()
+
+
+@pytest.mark.parametrize("shift", [-3600, 3600])
+async def test_clock_change_does_not_change_tracked_time(timer_env, monkeypatch, shift):
+    timer, store, cache, _, _ = timer_env
+    elapsed = 0
+    monkeypatch.setattr("services.timer.clock.seconds", lambda: elapsed)
+    timer.start(task())
+    await settle()
+    Clock.value += timedelta(seconds=shift)
+    elapsed = 125
+    timer.sync_from_wall_clock()
+    assert timer.seconds == 125
+    timer.stop()
+    await timer.wait_closed()
+    cache.apply_spent.assert_called_with({1: 125})

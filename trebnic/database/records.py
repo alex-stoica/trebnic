@@ -256,6 +256,14 @@ class RecordsMixin:
             logger.error(f"Error loading time entries: {e}")
             raise DatabaseError(f"Failed to load time entries: {e}") from e
 
+    async def overlaps_entry(self, start, end, exclude=None):
+        async with self._get_connection() as conn:
+            return bool(await conn.execute_fetchall(
+                "SELECT 1 FROM time_entries WHERE id IS NOT ? AND start_time < ? "
+                "AND (end_time IS NULL OR end_time > ?) LIMIT 1",
+                (exclude, end.isoformat(), start.isoformat()),
+            ))
+
     async def load_time_entries_for_task(self, task_id: int) -> List[Dict[str, Any]]:
         """Load one task's entries."""
         return [row async for row in self.iter_time_entries_for_task(task_id)]

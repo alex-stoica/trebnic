@@ -323,14 +323,25 @@ class TimeEntriesView:
                 spacing=SPACING_XS,
             )
 
+        warned = None
+
         async def save_async(e) -> None:
-            nonlocal accepting_input
+            nonlocal accepting_input, warned
             if not accepting_input or cur["end"] <= cur["start"] or cur["end"] > datetime.now():
                 return
             accepting_input = False
             save_btn.disabled = cancel_btn.disabled = content.disabled = True
             self.page.update()
             try:
+                interval = (cur["start"], cur["end"])
+                if warned != interval and await self.time_entry_service.overlaps(*interval, entry.id if is_edit else None):
+                    warned = interval
+                    accepting_input = True
+                    save_btn.disabled = cancel_btn.disabled = content.disabled = False
+                    error_text.value = t("overlap_warning")
+                    error_text.visible = True
+                    self.page.update()
+                    return
                 if is_edit:
                     edited = replace(entry, start_time=cur["start"], end_time=cur["end"])
                     _, affected = await self.time_entry_service.save_entry_with_recompute(edited)

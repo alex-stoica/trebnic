@@ -10,6 +10,7 @@ from threading import RLock
 from typing import Callable, Optional
 
 from config import MIN_TIMER_SECONDS
+from services import elapsed as clock
 from database import DatabaseError
 from events import event_bus, AppEvent
 from models.entities import Task, TimeEntry
@@ -29,6 +30,7 @@ class _Session:
     task: Task
     entry: TimeEntry
     recovered: Optional[TimeEntry] = None
+    started: float = field(default_factory=lambda: clock.seconds())
     end: Optional[datetime] = None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     loop: Optional[asyncio.AbstractEventLoop] = None
@@ -119,8 +121,9 @@ class TimerService:
             self.seconds, self.running = 0, False
 
     def _elapsed(self, session: _Session) -> int:
-        end = session.end or datetime.now()
-        return max(0, int((end - session.entry.start_time).total_seconds()))
+        if session.end is not None:
+            return int((session.end - session.entry.start_time).total_seconds())
+        return max(0, int(clock.seconds() - session.started))
 
     async def _run(self, session: _Session) -> Optional[Exception]:
         session.loop = asyncio.get_running_loop()
@@ -190,7 +193,7 @@ class TimerService:
             if session.end is not None:
                 return
             try:
-                session.entry.heartbeat_at = datetime.now()
+                session.entry.heartbeat_at = session.entry.start_time + timedelta(seconds=self._elapsed(session))
                 await self._time_entry_svc.save_time_entry(session.entry)
                 session.heartbeat_seconds = self._elapsed(session)
             except (DatabaseError, OSError):
@@ -211,7 +214,8 @@ class TimerService:
     async def _persist_stop(self, entry, elapsed):
         if elapsed >= MIN_TIMER_SECONDS:
             end = entry.start_time + timedelta(seconds=elapsed)
-            finished = replace(entry, end_time=end, heartbeat_at=None)
+            end = min(end, datetime.now())
+            finished = replace(entry, start_time=end - timedelta(seconds=elapsed), end_time=end, heartbeat_at=None)
             _, affected = await self._time_entry_svc.save_entry_with_recompute(finished)
             return affected
         if entry.id is not None:

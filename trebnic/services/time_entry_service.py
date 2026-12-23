@@ -64,6 +64,9 @@ class TimeEntryService:
         """Stale running entries (end_time NULL) other than keep_id."""
         return await db.load_orphaned_running_entries(keep_id)
 
+    async def overlaps(self, start, end, exclude=None):
+        return await db.overlaps_entry(start, end, exclude)
+
     async def add_manual_entry(
         self, task_id: int, start_time: datetime, end_time: datetime
     ) -> Tuple[TimeEntry, Dict[int, int]]:
