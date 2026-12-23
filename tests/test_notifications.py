@@ -35,6 +35,19 @@ def _make_task(due: date, title: str = "Buy milk", task_id: int = 42) -> Task:
     )
 
 
+async def test_actions_without_app_storage_stay_in_foreground(svc, monkeypatch):
+    monkeypatch.delenv("FLET_APP_STORAGE_DATA", raising=False)
+    listen = AsyncMock()
+    monkeypatch.setattr("services.notification_actions.listen", listen)
+    svc._backend = NotificationBackend.FLET_EXTENSION
+    svc._flet_notifications = AsyncMock()
+    svc._headless_actions = True
+    await svc._prepare_task_actions()
+    listen.assert_not_awaited()
+    assert not svc._headless_actions
+    assert all(action["shows_user_interface"] for action in svc._task_nudge_actions())
+
+
 async def test_unlock_tolerates_unavailable_notification_bridge(svc):
     replay = AsyncMock(side_effect=[TimeoutError(), RuntimeError(), None])
     svc._flet_notifications = SimpleNamespace(replay_notifications=replay)

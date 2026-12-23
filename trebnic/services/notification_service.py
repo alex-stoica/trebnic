@@ -284,7 +284,7 @@ class NotificationService(AndroidNotifications, DesktopNotifications):
             return
         from services import notification_actions
         from services.auth import SETTING_ENCRYPTION_ENABLED
-        if await db.get_setting(SETTING_ENCRYPTION_ENABLED, False):
+        if not os.getenv("FLET_APP_STORAGE_DATA") or await db.get_setting(SETTING_ENCRYPTION_ENABLED, False):
             self._headless_actions = False
             return
         if self._action_server is None:
