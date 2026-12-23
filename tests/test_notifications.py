@@ -113,6 +113,8 @@ def test_next_trigger_time(svc: NotificationService, monkeypatch, hour, offset, 
         def now(cls):
             return now
     monkeypatch.setattr("services.notification_service.datetime", FixedDateTime)
+    monkeypatch.setattr("services.notification_android.datetime", FixedDateTime)
+    monkeypatch.setattr("services.notification_desktop.datetime", FixedDateTime)
     target = (now + timedelta(hours=offset)).time()
     trigger = svc._next_trigger_time(target)
     assert trigger == datetime.combine(now.date() + timedelta(days=day_delta), target)
@@ -142,6 +144,8 @@ async def test_rebuild_while_asleep_preserves_deferred_alarms(services, svc, bri
             return now
 
     monkeypatch.setattr("services.notification_service.datetime", Clock)
+    monkeypatch.setattr("services.notification_android.datetime", Clock)
+    monkeypatch.setattr("services.notification_desktop.datetime", Clock)
     state = services.state
     svc._get_state = lambda: state
     state.notifications_enabled = state.evening_preview_enabled = True

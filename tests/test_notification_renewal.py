@@ -61,7 +61,7 @@ async def test_lock_clears_displayed_details_even_when_reusing_id(alarms):
 
 
 async def test_near_overflow_replaces_last_slot_with_summary(alarms, monkeypatch):
-    monkeypatch.setattr("services.notification_service._ALARM_BUDGET", 2)
+    monkeypatch.setattr("services.notification_android._ALARM_BUDGET", 2)
     when = datetime.now() + timedelta(hours=1)
 
     async def plan(state):
@@ -293,6 +293,8 @@ async def test_custom_ids_never_overlap_inactivity(alarms, monkeypatch):
             return cls(2026, 12, 15, 7)
 
     monkeypatch.setattr("services.notification_service.datetime", Clock)
+    monkeypatch.setattr("services.notification_android.datetime", Clock)
+    monkeypatch.setattr("services.notification_desktop.datetime", Clock)
     today = Clock.now().date()
     state = alarms._get_state()
     state.daily_digest_time = time(8)
@@ -384,6 +386,8 @@ async def test_alarm_budget_prioritizes_nearest_across_sources(alarms, monkeypat
             return cls(2030, 1, 1, 10)
 
     monkeypatch.setattr("services.notification_service.datetime", Clock)
+    monkeypatch.setattr("services.notification_android.datetime", Clock)
+    monkeypatch.setattr("services.notification_desktop.datetime", Clock)
     tasks = [Task(str(i), 0, 0, None, None, id=i+1, reminder_time=f"12:{i:02}",
                   reminder_weekdays=list(range(7))) for i in range(15)]
     alarms._custom_reminder_tasks = AsyncMock(return_value=tasks)

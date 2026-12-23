@@ -148,8 +148,8 @@ async def test_windows_polls_and_delivers_a_due_reminder(services, monkeypatch):
     state.quiet_hours_start = state.quiet_hours_end = None
     await TrebnicAPI(services).add_task("Desktop reminder", due_date=date.today())
     sent = Mock()
-    monkeypatch.setattr(notifications, "plyer_notification", SimpleNamespace(notify=sent))
-    monkeypatch.setattr(notifications, "SCHEDULER_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr("services.notification_desktop.plyer_notification", SimpleNamespace(notify=sent))
+    monkeypatch.setattr("services.notification_desktop.SCHEDULER_INTERVAL_SECONDS", 0)
     check = svc._check_and_fire_digests
 
     async def poll_once():
