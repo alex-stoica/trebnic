@@ -79,7 +79,6 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "details_invalid_reminder": {"en": "Enter a time such as 19:00.", "ro": "Introdu o oră precum 19:00."},
     "details_reminder_needs_date": {"en": "Without a deadline, select at least one reminder weekday.", "ro": "Dacă treaba nu are termen, alege cel puțin o zi pentru memento."},
     "notifications": {"en": "Notifications", "ro": "Notificări"},
-    "email_weekly_stats": {"en": "Email weekly stats", "ro": "Statistici săptămânale prin e-mail"},
     "save_preferences": {"en": "Save preferences", "ro": "Salvează preferințele"},
     "preferences_saved": {"en": "Preferences saved", "ro": "Preferințe salvate"},
     "factory_reset": {"en": "Factory reset", "ro": "Resetare totală"},
@@ -424,15 +423,13 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "no_completion_date": {"en": "No completion date recorded", "ro": "Nicio dată de finalizare înregistrată"},
     "missing_completion_date": {"en": "Missing completion date", "ro": "Fără dată de finalizare"},
     "no_tasks": {"en": "No tasks yet", "ro": "Încă nicio treabă"},
-    "set_estimate": {"en": "Set estimate", "ro": "Setează estimarea"},
     "quick_due": {"en": "Due", "ro": "Termen"},
     "quick_project": {"en": "Project", "ro": "Proiect"},
-    "estimate_updated": {"en": "Estimate updated", "ro": "Estimare actualizată"},
     "search": {"en": "Search", "ro": "Caută"},
     "delete_task_title": {"en": "Delete task?", "ro": "Ștergi treaba?"},
     "delete_task_confirm": {
-        "en": "Delete \"{title}\" and all its tracked time? This cannot be undone.",
-        "ro": "Ștergi „{title}” și tot timpul înregistrat? Această acțiune nu poate fi anulată.",
+        "en": "Delete \"{title}\" and all its tracked time?",
+        "ro": "Ștergi „{title}” și tot timpul înregistrat?",
     },
     "delete_entry_confirm": {
         "en": "Delete this time entry? This cannot be undone.",
@@ -468,7 +465,6 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "menu_stats": {"en": "Stats", "ro": "Statistici"},
     "menu_encryption": {"en": "Encryption", "ro": "Criptare"},
     "menu_help": {"en": "Help", "ro": "Ajutor"},
-    "menu_logout": {"en": "Logout", "ro": "Deconectare"},
 
     # Auth dialogs
     "encryption_settings": {"en": "Encryption settings", "ro": "Setări de criptare"},
@@ -484,11 +480,6 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "set_up_encryption": {"en": "Set up encryption", "ro": "Configurează criptarea"},
     "change_password": {"en": "Change password", "ro": "Schimbă parola"},
     "update_master_password": {"en": "Update your master password", "ro": "Actualizează parola principală"},
-    "biometric_unlock": {"en": "Biometric unlock", "ro": "Deblocare biometrică"},
-    "biometric_unlock_desc": {
-        "en": "Use Face ID / Touch ID / fingerprint",
-        "ro": "Folosește amprenta sau recunoașterea facială.",
-    },
     "disable_encryption": {"en": "Disable encryption", "ro": "Dezactivează criptarea"},
     "disable_encryption_warning": {
         "en": "This will permanently remove encryption from all your data.",
@@ -553,7 +544,6 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "your_data_is_encrypted": {"en": "Your data is encrypted", "ro": "Datele tale sunt criptate"},
     "unlock": {"en": "Unlock", "ro": "Deblochează"},
     "unlock_trebnic": {"en": "Unlock Trebnic", "ro": "Deblochează Trebnic"},
-    "biometric_prompt_reason": {"en": "Confirm your identity to unlock the app.", "ro": "Confirmă-ți identitatea pentru a debloca aplicația."},
     "current_password": {"en": "Current password", "ro": "Parola curentă"},
     "new_password": {"en": "New password", "ro": "Parola nouă"},
     "confirm_new_password": {"en": "Confirm new password", "ro": "Confirmă parola nouă"},
@@ -735,7 +725,6 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "en": "A task with this name already exists",
         "ro": "O treabă cu acest nume există deja",
     },
-    "renamed_to": {"en": "Renamed to '{name}'", "ro": "Noul nume este „{name}”."},
 
     # Task dialogs - Assign project
     "assign_to_project": {"en": "Assign to project", "ro": "Atribuie unui proiect"},
@@ -749,63 +738,20 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
 
     # Task dialogs - Date picker
     "select_date": {"en": "Select date", "ro": "Selectează data"},
-    "recurrent_tasks_use_pattern": {
-        "en": "Recurrent tasks use their recurrence pattern.",
-        "ro": "Treburile recurente urmează regula de repetare.",
-    },
-    "edit_recurrence_to_change": {
-        "en": "Edit recurrence settings to change schedule.",
-        "ro": "Editează recurența pentru a schimba programul.",
-    },
-    "edit_recurrence": {
-        "en": "Edit recurrence",
-        "ro": "Editează recurența",
-    },
     "no_due_date": {"en": "🚫 No due date", "ro": "Fără termen"},
     "tomorrow": {"en": "Tomorrow", "ro": "Mâine"},
-    "pick_a_date": {"en": "Pick a date...", "ro": "Alege o dată…"},
-    "due_date_cleared": {"en": "Due date cleared", "ro": "Termen eliminat"},
     "task_moved_to_draft": {
         "en": "Task moved to Draft",
         "ro": "Treabă mutată în „La dospit”",
     },
-    "date_set_to": {"en": "Date set to {date}", "ro": "Termen stabilit pentru {date}"},
-    "date_set_to_see_today": {
-        "en": "Date set to {date} (see Today)",
-        "ro": "Termen stabilit pentru {date}. Vezi „Astăzi”.",
-    },
-    "date_set_to_see_upcoming": {
-        "en": "Date set to {date} (see Next)",
-        "ro": "Termen stabilit pentru {date}. Vezi „Viitoare”.",
-    },
 
     # Task dialogs - Recurrence
-    "on_these_days": {"en": "On these days", "ro": "În aceste zile"},
-    "freq_days": {"en": "Days", "ro": "Zile"},
-    "freq_weeks": {"en": "Weeks", "ro": "Săptămâni"},
-    "freq_months": {"en": "Months", "ro": "Luni"},
-    "enable_recurrence": {"en": "Enable recurrence", "ro": "Activează recurența"},
     "never": {"en": "Never", "ro": "Niciodată"},
     "on_date": {"en": "On date", "ro": "La data"},
-    "recur_from_completion": {
-        "en": "Recur from completion date",
-        "ro": "Calculează de la finalizare",
-    },
     "frequency_label": {"en": "Frequency", "ro": "Frecvență"},
     "repeat_every": {"en": "Repeat every", "ro": "Repetă la fiecare"},
     "behavior": {"en": "Behavior", "ro": "Comportament"},
-    "from_completion_explanation": {
-        "en": "When enabled, the next occurrence is calculated from the "
-              "completion date instead of the original due date. "
-              "Useful for habits like 'Every 30 days'.",
-        "ro": "Dacă activezi opțiunea, intervalul până la următoarea apariție începe în ziua finalizării. În caz contrar, începe la termenul inițial.",
-    },
     "ends": {"en": "Ends", "ro": "Se termină"},
-    "recurrence_updated": {"en": "Recurrence updated", "ro": "Recurență actualizată"},
-    "recurrence_disabled": {
-        "en": "Recurrence disabled",
-        "ro": "Recurență dezactivată",
-    },
     "recurrence_day_mon": {"en": "Mo", "ro": "Lu"},
     "recurrence_day_tue": {"en": "Tu", "ro": "Ma"},
     "recurrence_day_wed": {"en": "We", "ro": "Mi"},
@@ -866,6 +812,14 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "ro": "Nu s-a putut șterge notița: {error}",
     },
     "edit_note": {"en": "Edit note", "ro": "Editează notița"},
+    "refine_incomplete": {"en": "Incomplete reply. Your note is unchanged.", "ro": "Răspuns incomplet. Notița a rămas intactă."},
+    "before_refine": {"en": "Original", "ro": "Original"},
+    "after_refine": {"en": "Suggestion", "ro": "Propunere"},
+    "overlap_warning": {"en": "This overlaps another entry. Save again to confirm.", "ro": "Intervalul se suprapune cu altul. Apasă din nou pe Salvează pentru confirmare."},
+    "undo_failed": {"en": "Could not restore. Check for newer changes.", "ro": "Restaurarea a eșuat. Verifică modificările recente."},
+    "undo": {"en": "Undo", "ro": "Anulează modificarea"},
+    "series_conflict": {"en": "A later occurrence has changed. Check it before reopening.", "ro": "O apariție ulterioară s-a schimbat. Verific-o înainte de redeschidere."},
+    "lock_now": {"en": "Lock now", "ro": "Blochează acum"},
     "refine_hint": {"en": "Refine with AI...", "ro": "Rafinează cu AI..."},
     "refining_note": {"en": "Refining...", "ro": "Se rafinează..."},
 
@@ -901,7 +855,6 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "none_date": {"en": "No date", "ro": "Fără termen"},
 
     # Task dialogs - Duration completion
-    "drag_to_adjust": {"en": "drag to adjust", "ro": "Trage pentru a regla durata"},
 
     "relu_chat": {"en": "Relu Chat", "ro": "Chat Relu"},
     "ask_relu": {"en": "Ask Relu to get something done…", "ro": "Ce să rezolve Relu?"},

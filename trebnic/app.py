@@ -18,6 +18,7 @@ from services.notification_service import notification_service
 from ui.components import ProjectSidebarItem
 from ui.components.project_controls import project_label
 from ui.helpers import guard_task_action
+from ui.session_lock import SessionLock
 from ui.app_initializer import AppInitializer, apply_page_locale, apply_page_palette
 
 
@@ -30,6 +31,10 @@ class TrebnicApp:
         self._subscriptions: List[Subscription] = []
 
         self._components = components
+        self._session_lock = SessionLock(self._lock_now)
+        self._locking = False
+        page.on_keyboard_event = self._activity
+        page.on_connect = self._on_connect
 
         self._pending_error = self._components.pending_error
 
@@ -115,13 +120,24 @@ class TrebnicApp:
         if e.type == ft.WindowEventType.CLOSE and await self.note_editor_view.flush_draft():
             await self.page.window.destroy()
 
+    async def _activity(self, e):
+        ft.context.disable_auto_update()
+        self._session_lock.activity()
+
+    async def _on_connect(self, e):
+        await self._session_lock.resume()
+
     async def _on_disconnect(self, e: ft.ControlEvent) -> None:
+        if session := getattr(self, "_session_lock", None):
+            session.suspend()
         await self.note_editor_view.flush_draft()
 
     async def _on_app_lifecycle_state_change(self, e: ft.AppLifecycleStateChangeEvent) -> None:
         """Flush notes on suspend, sync timers on resume."""
         ft.context.disable_auto_update()
         if e.state in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
+            if session := getattr(self, "_session_lock", None):
+                await session.resume()
             if self.timer_svc.running:
                 event_bus.emit(AppEvent.TIMER_SYNC)
             if e.state == ft.AppLifecycleState.RESUME and self.state.notifications_enabled:
@@ -132,6 +148,8 @@ class TrebnicApp:
             await self.chatgpt_bridge.resume()
         elif e.state in (ft.AppLifecycleState.INACTIVE, ft.AppLifecycleState.HIDE,
                          ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.DETACH):
+            if session := getattr(self, "_session_lock", None):
+                session.suspend()
             if e.state != ft.AppLifecycleState.INACTIVE and (voice := getattr(self, 'voice_input', None)):
                 await asyncio.gather(voice.cancel(), self.note_editor_view.flush_draft())
             else:
@@ -139,6 +157,8 @@ class TrebnicApp:
 
     async def _cleanup(self) -> None:
         """Clean up all resources."""
+        if session := getattr(self, "_session_lock", None):
+            session.cancel()
         self._unsubscribe_all()
 
         # Clean up task handler subscriptions
@@ -167,6 +187,32 @@ class TrebnicApp:
         except Exception as e:
             logger.warning(f"Error closing database on cleanup: {e}")
 
+    async def _lock_now(self, e=None):
+        auth = self.auth_ctrl
+        if not auth or not auth.is_encryption_enabled or not auth.is_unlocked or self._locking:
+            return
+        self._locking = True
+        try:
+            self._root.visible = False
+            self.drawer.open = False
+            for control in self.page.overlay:
+                if isinstance(control, (ft.DatePicker, ft.TimePicker)):
+                    control.open = False
+            self.snack.snack.open = False
+            self.snack.snack.on_action = None
+            self.snack.snack.content = ft.Text("")
+            while self.page.pop_dialog() is not None:
+                pass
+            self.page.update()
+            try:
+                await asyncio.wait_for(self.note_editor_view.flush_draft(), timeout=3)
+            except TimeoutError:
+                logger.warning("Note flush timed out on lock")
+        finally:
+            auth.lock()
+            self._locking = False
+            auth.show_unlock_dialog(allow_cancel=False)
+
     async def _init_auth(self) -> None:
         """Initialize authentication and show unlock dialog if needed."""
         if self.auth_ctrl is None:
@@ -183,6 +229,8 @@ class TrebnicApp:
             # Reload data with decryption enabled - use async version
             # This emits REFRESH_UI which triggers UI rebuild with fresh Task objects
             await self.service.reload_state_async()
+            self._root.visible = True
+            self._session_lock.activity()
             await notification_service.replay_pending_actions()
             await notification_service.reschedule_digests()
             # Also rebuild sidebar in case project names were encrypted
@@ -196,7 +244,7 @@ class TrebnicApp:
 
         # Show unlock dialog if app is locked
         if self.auth_ctrl.needs_unlock:
-            self.auth_ctrl.show_unlock_dialog(allow_cancel=True)
+            self.auth_ctrl.show_unlock_dialog(allow_cancel=False)
 
     def _on_refresh_ui(self, data: Any) -> None:
         """Handle UI refresh events."""
@@ -546,10 +594,8 @@ class TrebnicApp:
                     ),
                 ])
 
-        items.extend([
-            ft.PopupMenuItem(),
-            ft.PopupMenuItem(content=t("menu_logout"), icon=ft.Icons.LOGOUT),
-        ])
+        if getattr(self, "auth_ctrl", None) and self.auth_ctrl.is_encryption_enabled:
+            items.append(ft.PopupMenuItem(content=t("lock_now"), icon=ft.Icons.LOCK, on_click=self._lock_now))
 
         return items
 
@@ -711,6 +757,10 @@ class TrebnicApp:
             visible=True,
         )
 
+    async def _search(self, e):
+        from ui.dialogs.search import open_search
+        await open_search(self)
+
     def _build_header(self) -> None:
         """Build header actions."""
         self.settings_menu = ft.PopupMenuButton(
@@ -729,6 +779,7 @@ class TrebnicApp:
             controls=[
                 self.menu_btn,
                 ft.Container(expand=True),
+                ft.IconButton(ft.Icons.SEARCH, tooltip=t("search"), on_click=self._search),
                 self.log_time_btn,
                 self.settings_menu,
             ]
@@ -785,12 +836,15 @@ class TrebnicApp:
         self.page.on_resize = self._handle_resize
         self.page.on_media_change = ft.context.disable_auto_update
         self._apply_responsive_layout()
-        self.page.add(
-            ft.SafeArea(
+        self._root = ft.SafeArea(
+            content=ft.GestureDetector(
                 content=ft.Stack([main_row, self.timer_widget], expand=True),
-                expand=True,
-            )
+                on_tap_down=self._activity, expand=True,
+            ),
+            visible=not (self.auth_ctrl and self.auth_ctrl.needs_unlock),
+            expand=True,
         )
+        self.page.add(self._root)
         self.page.run_task(self.update_content)
 
     def _show_pending_errors(self) -> None:

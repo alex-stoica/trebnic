@@ -85,6 +85,8 @@ def open_unlock_dialog(
     loading = ft.ProgressRing(width=16, height=16, stroke_width=2, visible=False)
 
     async def handle_unlock(e: Optional[ft.ControlEvent] = None) -> None:
+        if loading.visible:
+            return
         password = password_field.value or ""
 
         if not password:
@@ -106,7 +108,7 @@ def open_unlock_dialog(
                 error_text.value = t("incorrect_password")
                 error_text.visible = True
                 password_field.value = ""
-                password_field.focus()
+                await password_field.focus()
         except (DatabaseError, OSError, ValueError):
             error_text.value = t("failed")
             error_text.visible = True
@@ -209,7 +211,7 @@ def open_setup_password_dialog(
             error_text.value = t("passwords_do_not_match")
             error_text.visible = True
             confirm_field.value = ""
-            confirm_field.focus()
+            await confirm_field.focus()
             page.update()
             return
 
@@ -339,7 +341,7 @@ def open_change_password_dialog(
             error_text.value = t("new_passwords_do_not_match")
             error_text.visible = True
             confirm_field.value = ""
-            confirm_field.focus()
+            await confirm_field.focus()
             page.update()
             return
 
@@ -355,7 +357,7 @@ def open_change_password_dialog(
                 error_text.value = t("current_password_incorrect")
                 error_text.visible = True
                 current_field.value = ""
-                current_field.focus()
+                await current_field.focus()
         except (DatabaseError, OSError, ValueError) as ex:
             error_text.value = f"{t('failed')}: {ex}"
             error_text.visible = True
@@ -436,7 +438,7 @@ def _open_disable_confirmation(
                 error_text.value = t("incorrect_password")
                 error_text.visible = True
                 password_field.value = ""
-                password_field.focus()
+                await password_field.focus()
         except (DatabaseError, OSError, ValueError) as ex:
             error_text.value = f"{t('failed')}: {ex}"
             error_text.visible = True
@@ -494,24 +496,18 @@ def _open_disable_confirmation(
 def open_encryption_settings_dialog(
     page: ft.Page,
     is_enabled: bool,
-    is_passkey_available: bool,
-    is_passkey_enabled: bool,
     on_setup: Callable[[], None],
     on_change_password: Callable[[], None],
     on_disable: Callable[[str], Awaitable[bool]],
-    on_toggle_passkey: Callable[[bool], Awaitable[None]],
 ) -> None:
     """Open encryption settings dialog.
 
     Args:
         page: Flet page
         is_enabled: Whether encryption is currently enabled
-        is_passkey_available: Whether biometric auth is available
-        is_passkey_enabled: Whether biometric auth is enabled
         on_setup: Callback to open setup dialog
         on_change_password: Callback to open change password dialog
         on_disable: Async callback (password) -> success to disable encryption
-        on_toggle_passkey: Async callback to toggle passkey (True = enable)
     """
 
     def create_setting_row(icon: str, title: str, subtitle: str, action: ft.Control) -> ft.Container:
@@ -560,24 +556,6 @@ def open_encryption_settings_dialog(
                 ),
             ),
         ]
-
-        # Passkey option (if available)
-        if is_passkey_available and is_passkey_enabled:
-            async def toggle_passkey(e):
-                await on_toggle_passkey(False)
-                page.pop_dialog()
-
-            rows.append(
-                create_setting_row(
-                    ft.Icons.FINGERPRINT,
-                    t("biometric_unlock"),
-                    t("biometric_unlock_desc"),
-                    ft.Switch(
-                        value=True,
-                        on_change=lambda e: page.run_task(toggle_passkey),
-                    ),
-                )
-            )
 
         # Disable encryption option - closes settings dialog, opens confirmation
         def handle_disable_click(e):

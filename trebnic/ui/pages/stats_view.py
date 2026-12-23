@@ -21,7 +21,7 @@ from config import (
     PADDING_2XL,
 )
 from events import event_bus, AppEvent, Subscription
-from i18n import format_count, format_date, t
+from i18n import format_number, format_count, format_date, t
 from models.entities import AppState
 from registry import registry, Services
 from services.stats import stats_service
@@ -157,7 +157,7 @@ class StatsPage:
         time_tracked = seconds_to_time(stats.total_time_tracked_seconds)
 
         outcomes = stats.outcomes
-        success = "—" if outcomes.success_percent is None else f"{outcomes.success_percent:.1f}%"
+        success = "—" if outcomes.success_percent is None else f"{format_number(outcomes.success_percent)}%"
 
         # Format streak
         streak_text = format_count(streak, "day", "days")
@@ -219,14 +219,14 @@ class StatsPage:
         for label, group, sign in (("underestimated", outcomes.underestimated, "+"),
                                    ("overestimated", outcomes.overestimated, "−")):
             count = format_count(group.count, "task_unit", "tasks")
-            value = t("estimate_gap").format(count=count, sign=sign, percent=f"{group.mean_percent:.1f}",
+            value = t("estimate_gap").format(count=count, sign=sign, percent=format_number(group.mean_percent),
                                               time=seconds_to_time(round(group.mean_seconds))) if group.count else count
             metric(label, value if outcomes.comparable_estimates else t("no_data_yet"))
         rows.append(ft.Text(t("estimate_sample").format(exact=outcomes.exact_estimates,
                                                         total=outcomes.comparable_estimates), size=FONT_SIZE_SM))
         rows.append(ft.Divider())
         delay = outcomes.average_delay_days
-        value = (t("delay_value").format(days=f"{delay:.1f}", count=outcomes.dated_completions)
+        value = (t("delay_value").format(days=format_number(delay), count=outcomes.dated_completions)
                  if delay is not None else t("no_data_yet"))
         metric("average_delay", value)
         rows.append(ft.Text(t("delay_basis"), size=FONT_SIZE_SM))

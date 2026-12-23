@@ -1,11 +1,9 @@
 import asyncio
-import base64
 import json
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -187,18 +185,14 @@ async def test_writes_queued_during_rotation_use_the_new_key(auth, services, mon
     assert data[2:5] == ["updated project", "updated diary", "updated key"]
 
 
-async def test_password_change_rewraps_existing_biometric_secret(auth, monkeypatch):
+async def test_password_change_clears_legacy_biometric_settings(auth):
     import services.auth as module
-    secret = base64.b64encode(bytes(range(32))).decode("ascii")
-    monkeypatch.setattr(module, "KEYRING_AVAILABLE", True)
-    monkeypatch.setattr(module, "keyring", SimpleNamespace(get_password=lambda *args: secret), raising=False)
     await auth.setup_master_password("old password")
-    auth._config.passkey_enabled = True
     await db.set_setting(module.SETTING_PASSKEY_ENABLED, True)
+    await db.set_setting(module.SETTING_BIOMETRIC_WRAPPED_KEY, "obsolete")
     assert await auth.change_master_password("old password", "new password")
-    wrapped = await db.get_setting(module.SETTING_BIOMETRIC_WRAPPED_KEY)
-    salt = base64.b64decode(await db.get_setting(module.SETTING_BIOMETRIC_SALT))
-    assert module.unwrap_key_from_biometric(wrapped, bytes(range(32)), salt) == crypto.raw_key
+    assert not await db.get_setting(module.SETTING_PASSKEY_ENABLED)
+    assert await db.get_setting(module.SETTING_BIOMETRIC_WRAPPED_KEY) is None
     assert await auth.disable_encryption("new password")
     assert not await db.get_setting(module.SETTING_PASSKEY_ENABLED)
     assert await db.get_setting(module.SETTING_BIOMETRIC_WRAPPED_KEY) is None
@@ -436,17 +430,19 @@ async def test_stored_kdf_and_unknown_method(auth, monkeypatch):
     assert not await auth.unlock_with_password("old password")
 
 
-async def test_no_prompt_never_retrieves_a_biometric_secret(monkeypatch):
-    monkeypatch.setattr(auth_module, "KEYRING_AVAILABLE", True)
-    monkeypatch.setattr(auth_module, "_is_android", True)
-    monkeypatch.setattr(auth_module, "ANDROID_BIOMETRIC_AVAILABLE", False)
-    monkeypatch.setattr(auth_module.sys, "platform", "linux")
-    backend = Mock()
-    monkeypatch.setattr(auth_module, "keyring", backend, raising=False)
-    service = auth_module.PasskeyService()
-    assert not service.is_available
-    assert await service.retrieve_key_with_biometric("id", AsyncMock()) is None
-    backend.get_password.assert_not_called()
+async def test_password_work_off_loop(auth, monkeypatch):
+    import threading
+    main = threading.get_ident()
+    derive = auth._password_key
+
+    def check(password):
+        assert threading.get_ident() != main
+        return derive(password)
+
+    monkeypatch.setattr(auth, "_password_key", check)
+    await auth.setup_master_password("example password")
+    auth.lock()
+    assert await auth.unlock_with_password("example password")
 
 
 async def test_legacy_snapshots_removed_by_encryption_and_reset(auth, services, tmp_path):

@@ -282,7 +282,6 @@ class AppState:
     is_mobile: bool = False
     editing_project_id: Optional[str] = None
     default_estimated_minutes: int = 15
-    email_weekly_stats: bool = False
     language: str = "en"
     color_scheme: str = "classic"
     current_page: PageType = PageType.TASKS

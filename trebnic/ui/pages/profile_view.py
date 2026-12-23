@@ -31,6 +31,7 @@ from config import (
     PADDING_2XL,
 )
 from models.entities import AppState, Task
+import database
 from database import BackupPasswordRequired, DatabaseError, db
 from services.auth import SETTING_ENCRYPTION_ENABLED, SETTING_FIELDS_MIGRATED
 from services.logic import TaskService
@@ -75,7 +76,11 @@ class ProfilePage:
         self.navigate = navigate
         self._color_scheme_lock = asyncio.Lock()
         self._alarm_status = None
-        self._avatar_path: Optional[str] = None
+        self._avatar_file = database.DB_PATH.with_name("profile-avatar")
+        try:
+            self._avatar = self._avatar_file.read_bytes()
+        except OSError:
+            self._avatar = None
         self._avatar_icon: Optional[ft.Icon] = None
         self._avatar_image: Optional[ft.Image] = None
         self._file_picker = ft.FilePicker()
@@ -93,11 +98,22 @@ class ProfilePage:
                 allowed_extensions=["png", "jpg", "jpeg", "gif", "webp"],
                 dialog_title=t("select_profile_photo"),
             )
-            if files and len(files) > 0:
-                self._avatar_path = files[0].path
+            if files and files[0].path:
+                def store():
+                    data = Path(files[0].path).read_bytes()
+                    temp = self._avatar_file.with_suffix(".tmp")
+                    temp.write_bytes(data)
+                    temp.replace(self._avatar_file)
+                    return data
+
+                try:
+                    self._avatar = await asyncio.to_thread(store)
+                except OSError:
+                    self.snack.show(t("failed"), COLORS["danger"])
+                    return
                 if self._avatar_icon and self._avatar_image:
                     self._avatar_icon.visible = False
-                    self._avatar_image.src = self._avatar_path
+                    self._avatar_image.src = self._avatar
                     self._avatar_image.visible = True
                     self.page.update()
         self.page.run_task(_pick_avatar)
@@ -276,7 +292,9 @@ class ProfilePage:
             async def _reset() -> None:
                 try:
                     await self.task_service.reset()
-                except DatabaseError as ex:
+                    self._avatar_file.unlink(missing_ok=True)
+                    self._avatar = None
+                except (DatabaseError, OSError) as ex:
                     self.snack.show(t("factory_reset_failed").format(error=ex), COLORS["danger"])
                     return
                 close()
@@ -379,23 +397,6 @@ class ProfilePage:
             display_scheme()
 
         scheme_picker = self._build_color_scheme_picker(change_scheme)
-
-        def on_email_change(e: ft.ControlEvent) -> None:
-            self.state.email_weekly_stats = e.control.value
-
-            async def _do() -> None:
-                try:
-                    await db.set_setting("email_weekly_stats", e.control.value)
-                except DatabaseError as ex:
-                    self.snack.show(f"{t('failed')}: {ex}", COLORS["danger"])
-            self.page.run_task(_do)
-
-        email_cb = ft.Checkbox(
-            value=self.state.email_weekly_stats,
-            label=t("email_weekly_stats"),
-            label_style=ft.TextStyle(size=FONT_SIZE_LG),
-            on_change=on_email_change,
-        )
 
         notification_sub_controls = ft.Column(spacing=SPACING_SM)
 
@@ -544,9 +545,7 @@ class ProfilePage:
         notification_sub_controls.visible = self.state.notifications_enabled
 
         def reset_defaults(e: ft.ControlEvent) -> None:
-            email_cb.value = False
             self.state.default_estimated_minutes = 15
-            self.state.email_weekly_stats = False
             if get_language() != "en":
                 self.state.language = "en"
                 set_language("en")
@@ -558,7 +557,6 @@ class ProfilePage:
                     await self._save_color_scheme("classic")
                     display_scheme()
                     await db.set_setting("default_estimated_minutes", 15)
-                    await db.set_setting("email_weekly_stats", False)
                     await db.set_setting("language", self.state.language)
                 except DatabaseError as ex:
                     self.snack.show(f"{t('failed')}: {ex}", COLORS["danger"])
@@ -571,7 +569,6 @@ class ProfilePage:
                     ft.Divider(height=SPACING_SM, color=COLORS["border"]),
                     ft.Row([ft.Text(t("color_scheme"), size=FONT_SIZE_LG), scheme_picker],
                            spacing=SPACING_MD, run_spacing=SPACING_XS, wrap=True),
-                    email_cb,
                     preference_row("notifications_enabled", "notifications_enabled", on_toggle=on_notifications_toggle),
                     notification_sub_controls,
                     ft.Divider(height=SPACING_SM, color=COLORS["border"]),
@@ -653,15 +650,15 @@ class ProfilePage:
             ft.Icons.ACCOUNT_CIRCLE,
             size=64,
             color=COLORS["accent"],
-            visible=self._avatar_path is None,
+            visible=self._avatar is None,
         )
         self._avatar_image = ft.Image(
-            src=self._avatar_path or "",
+            src=self._avatar or "",
             width=64,
             height=64,
             fit=ft.BoxFit.COVER,
             border_radius=32,
-            visible=self._avatar_path is not None,
+            visible=self._avatar is not None,
         )
         avatar_section = ft.Container(
             content=ft.Column(

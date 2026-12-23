@@ -380,7 +380,7 @@ class TrebnicAPI:
     # -----------------------------------------------------------------------
 
     _SAFE_SETTINGS = {
-        "default_estimated_minutes", "email_weekly_stats", "language", "color_scheme",
+        "default_estimated_minutes", "language", "color_scheme",
         "notifications_enabled", "notify_timer_complete",
         "quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end",
         "daily_digest_enabled", "daily_digest_time", "reading_suggestions_enabled",

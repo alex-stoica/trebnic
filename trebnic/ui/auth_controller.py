@@ -189,23 +189,19 @@ class AuthController:
                 password,
                 decrypt_data_fn=db.reencrypt_all_data,
             )
+            if success:
+                from events import AppEvent, event_bus
+                event_bus.emit(AppEvent.SIDEBAR_REBUILD)
             if success and self.snack:
                 self.snack.show(t("encryption_disabled"), COLORS["green"])
             return success
 
-        async def handle_toggle_passkey(enable: bool) -> None:
-            if not enable:
-                await self._auth.disable_passkey()
-
         open_encryption_settings_dialog(
             self.page,
             is_enabled=self._auth.is_encryption_enabled,
-            is_passkey_available=self._auth.is_passkey_available,
-            is_passkey_enabled=self._auth.is_passkey_enabled,
             on_setup=lambda: self.show_setup_dialog(),
             on_change_password=lambda: self.show_change_password_dialog(),
             on_disable=handle_disable,
-            on_toggle_passkey=handle_toggle_passkey,
         )
 
     def lock(self) -> None:
@@ -215,16 +211,3 @@ class AuthController:
         self._auth.lock()
         if self._on_locked:
             self._on_locked()
-
-    async def try_biometric_unlock(self) -> bool:
-        """Attempt to unlock using biometric authentication.
-
-        Returns:
-            True if unlock succeeded, False otherwise
-        """
-        if self._auth is None:
-            return False
-        success = await self._auth.unlock_with_passkey()
-        if success and self._on_unlocked:
-            await self._on_unlocked()
-        return success

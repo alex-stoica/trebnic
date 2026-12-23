@@ -30,7 +30,6 @@ class SettingsService:
     async def save_settings(self) -> None:
         """Save application settings to database."""
         await db.set_setting("default_estimated_minutes", self.state.default_estimated_minutes)
-        await db.set_setting("email_weekly_stats", self.state.email_weekly_stats)
         await db.set_setting("language", self.state.language)
         await db.set_setting("color_scheme", self.state.color_scheme)
         # Notification settings
