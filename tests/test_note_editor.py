@@ -213,9 +213,16 @@ async def test_note_dictation_preserves_instruction_across_sessions(app, voice_e
     monkeypatch.setattr("ui.pages.note_editor_view.refine_note", refine)
     await editor._refine_async()
     refine.assert_awaited_once_with("Original", expected)
+    assert (await app.notes.get_note(day)).content == "Original"
+    preview = app.page.show_dialog.call_args.args[0]
+    preview.open = True
+    await preview.actions[-1].on_click(None)
     editor.emit("întârziat", final=True)
     assert editor._refine_field.value == ""
     assert (await app.notes.get_note(day)).content == "Reformulare"
+    editor.snack.show.call_args.kwargs["on_action"]()
+    await drain(app)
+    assert (await app.notes.get_note(day)).content == "Original"
 
 
 async def test_late_dictation_preserves_manual_edit_and_next_note(app, voice_editor):
@@ -553,3 +560,44 @@ async def test_note_write_queued_behind_data_replacement(app, monkeypatch, resto
     await asyncio.gather(replacing, writing)
     note = await app.notes.get_note(day)
     assert (note.content if note else None) == ("Imported" if restore else None)
+
+
+async def test_offline_refine_preserves_note_and_reports_error(app, voice_editor, monkeypatch):
+    import httpx
+    from i18n import t
+    await app.notes.save_note(date.today(), "Original")
+    await open_note(app, date.today())
+    voice_editor._refine_field.value = "Shorter"
+    monkeypatch.setattr("ui.pages.note_editor_view.refine_note", AsyncMock(side_effect=httpx.ConnectError("offline")))
+    await voice_editor._refine_async()
+    assert voice_editor.snack.show.call_args.args[0] == t("error_connection")
+    assert (await app.notes.get_note(date.today())).content == "Original"
+
+
+async def test_undo_does_not_overwrite_newer_note(app, voice_editor, monkeypatch):
+    await app.notes.save_note(date.today(), "Original")
+    field = await open_note(app, date.today())
+    voice_editor._refine_field.value = "Shorter"
+    monkeypatch.setattr("ui.pages.note_editor_view.refine_note", AsyncMock(return_value="New"))
+    await voice_editor._refine_async()
+    preview = app.page.show_dialog.call_args.args[0]
+    preview.open = True
+    await preview.actions[-1].on_click(None)
+    field.value = "Updated"
+    await voice_editor.flush_draft()
+    voice_editor.snack.show.call_args.kwargs["on_action"]()
+    await drain(app)
+    assert (await app.notes.get_note(date.today())).content == "Updated"
+
+
+async def test_undo_note_deletion_restores_draft(app):
+    day = date.today() - timedelta(days=1)
+    await app.notes.save_note(day, "Original")
+    field = await open_note(app, day)
+    field.value = "Latest"
+    app.note_editor_view._confirm_delete(day)
+    app.page.show_dialog.call_args.args[0].actions[-1].on_click(None)
+    await drain(app)
+    app.note_editor_view.snack.show.call_args.kwargs["on_action"]()
+    await drain(app)
+    assert (await app.notes.get_note(day)).content == "Latest"

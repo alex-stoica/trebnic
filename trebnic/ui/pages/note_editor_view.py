@@ -7,9 +7,10 @@ from typing import Callable, Optional
 import httpx
 
 from config import COLORS, NavItem, PageType, FONT_SIZE_BASE, FONT_SIZE_LG, FONT_SIZE_XL, FONT_SIZE_2XL, SPACING_LG
-from database import DatabaseError
+from database import DatabaseError, db
 from i18n import format_date, t
 from models.entities import AppState
+from services import chat_session
 from services.claude_service import load_api_key, refine_note
 from services.daily_notes_service import DailyNoteService
 from ui.dialogs.base import open_dialog
@@ -233,12 +234,12 @@ class NoteEditorView:
         field = self._note_field
         if field is None or field.read_only or self._refine_btn.disabled:
             return
-        content = (field.value or "").strip()
+        content = field.value or ""
         instruction = (self._refine_field.value or "").strip()
         if not instruction:
             self.snack.show(t("refine_hint"))
             return
-        if not content:
+        if not content.strip():
             self.snack.show(t("note_empty_for_refine"), COLORS["danger"])
             return
         self._refine_btn.disabled = True
@@ -253,15 +254,15 @@ class NoteEditorView:
         self._refine_field.hint_text = t("refining_note")
         self.page.update()
         try:
+            epoch = chat_session.epoch()
             refined = await refine_note(content, instruction)
-            if field is self._note_field and (field.value or "").strip() == content:
-                field.value = refined
-                if self._refine_field.value == submitted:
-                    self._refine_field.value = ""
-                await self._save_draft(field)
+            if epoch != chat_session.epoch():
+                return
+            if field is self._note_field and field.value == content and refined.strip() and self._svc.data_generation == self._data_generation:
+                self._preview(field, content, refined, submitted)
         except ValueError as err:
             self.snack.show(str(err))
-        except (httpx.HTTPStatusError, httpx.TimeoutException) as err:
+        except httpx.HTTPError as err:
             self.snack.show(friendly_http_error(err), COLORS["danger"])
         finally:
             if field is self._note_field:
@@ -269,11 +270,43 @@ class NoteEditorView:
                 self._refine_field.hint_text = t("refine_hint")
                 self.page.update()
 
+    def _preview(self, field, original, refined, submitted):
+        async def replace_if_current(expected, replacement):
+            if (self._note_field is not field or field.value != expected
+                    or self._svc.data_generation != self._data_generation):
+                return False
+            field.value = replacement
+            saved = await self._save_draft(field)
+            if not saved and field.value == replacement:
+                field.value = expected
+            self.page.update()
+            return saved and self._note_field is field and field.value == replacement
+
+        async def apply(e):
+            if not dialog.open:
+                return
+            close()
+            if await replace_if_current(original, refined):
+                if self._refine_field.value == submitted:
+                    self._refine_field.value = ""
+                self.snack.show(t("after_refine"), action_label=t("undo"),
+                                on_action=lambda: self.page.run_task(replace_if_current, refined, original))
+
+        dialog, close = open_dialog(
+            self.page, t("after_refine"),
+            ft.Column([ft.Text(t("before_refine"), weight="bold"), ft.Text(original, selectable=True),
+                       ft.Text(t("after_refine"), weight="bold"), ft.Text(refined, selectable=True)], tight=True),
+            lambda cancel: [ft.TextButton(t("cancel"), on_click=cancel), ft.Button(t("save"), on_click=apply)],
+            scrollable=True,
+        )
+
     def _return_to_list(self) -> None:
         self.navigate(PageType.TASKS if self.state.selected_nav == NavItem.CALENDAR else PageType.NOTES)
 
     def _confirm_delete(self, note_date: date) -> None:
         field = self._note_field
+        if not field or field.read_only:
+            return
         date_label = format_date(note_date, "%A, %b %d, %Y")
 
         def do_delete(e: ft.ControlEvent) -> None:
@@ -281,6 +314,8 @@ class NoteEditorView:
                 async with self._write_lock:
                     if self._note_field is not field or self.note_date != note_date:
                         return
+                    content = field.value or ""
+                    generation = self._data_generation
                     try:
                         await self._svc.delete_note(note_date, expected_generation=self._data_generation)
                     except DatabaseError as err:
@@ -290,7 +325,20 @@ class NoteEditorView:
                         return
                     self.discard_draft()
                 close()
-                self.snack.show(t("daily_note_deleted"))
+                async def undo():
+                    try:
+                        async with db.atomic():
+                            if await self._svc.get_note(note_date) or self.note_date == note_date or not content:
+                                raise DatabaseError("Note changed")
+                            await self._svc.save_note(note_date, content, expected_generation=generation)
+                    except DatabaseError:
+                        self.snack.show(t("undo_failed"), COLORS["danger"])
+                        return
+                    self.state.editing_note_date = note_date
+                    self.navigate(PageType.NOTE_EDITOR)
+
+                self.snack.show(t("daily_note_deleted"), action_label=t("undo"),
+                                on_action=lambda: self.page.run_task(undo))
                 self.state.editing_note_date = None
                 self._return_to_list()
 

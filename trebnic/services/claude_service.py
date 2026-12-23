@@ -77,14 +77,11 @@ async def load_api_key() -> Optional[str]:
 # ── Standalone helpers ────────────────────────────────────────────────────
 
 async def refine_note(content: str, instruction: str) -> str:
-    """Refine a note using Claude. No tools, no TrebnicAPI dependency.
-
-    Raises:
-        ValueError: If API key is not configured.
-        httpx.HTTPStatusError: On API errors.
-        httpx.TimeoutException: On timeout.
-    """
+    """Refine without tools. Require a key and complete HTTP response."""
+    epoch = chat_session.epoch()
     api_key = await load_api_key()
+    if epoch != chat_session.epoch():
+        raise asyncio.CancelledError
     if not api_key:
         raise ValueError(t("api_key_required"))
 
@@ -96,11 +93,11 @@ async def refine_note(content: str, instruction: str) -> str:
     )
 
     async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-        resp = await client.post(
+        resp = await chat_session.send(client.post,
             API_URL,
             json={
                 "model": MODEL,
-                "max_tokens": MAX_TOKENS,
+                "max_tokens": 8192,
                 "temperature": TEMPERATURE,
                 "system": system,
                 "messages": [
@@ -114,9 +111,16 @@ async def refine_note(content: str, instruction: str) -> str:
             },
         )
         resp.raise_for_status()
-        data = resp.json()
-        blocks = data.get("content", [])
-        return "".join(b["text"] for b in blocks if b["type"] == "text")
+        try:
+            data = resp.json()
+            blocks = data["content"]
+            if data["stop_reason"] == "end_turn" and isinstance(blocks, list):
+                text = "".join(b["text"] for b in blocks if b["type"] == "text")
+                if text.strip():
+                    return text
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise ValueError(t("refine_incomplete"))
 
 
 # ── Service ──────────────────────────────────────────────────────────────
